@@ -1,6 +1,9 @@
 """
-T2T Userbot — Telegram-to-Telegram Channel Forwarder
-Forwards MKV/MP4 files from target channels to @FlimfyBoxBot PM.
+T2T Userbot — Telegram-to-Telegram Private Inbox Channel Forwarder
+Delivers MKV/MP4 video files from source channels directly into FlimfyBox's
+Private Inbox / Storage Channels (`NORMAL_INBOX_CHANNEL_ID`, optional
+`NORMAL_ARCHIVE_INBOX_CHANNEL_ID`, and `ADULT_INBOX_CHANNEL_ID`) for
+asynchronous processing via PostgreSQL `channel_ingest_queue`.
 """
 import os, re, sys, random, asyncio, logging
 from datetime import datetime, timedelta
@@ -19,6 +22,7 @@ except ImportError:
     sys.exit(1)
 
 import db_utils
+import inbox_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("T2T")
@@ -28,26 +32,38 @@ API_ID = int(os.environ.get("API_ID", 2040))
 API_HASH = os.environ.get("API_HASH", "b18441a1ff607e10a989891a5462e627")
 OWNER_ID = int(os.environ.get("OWNER_ID", 0))
 SESSION_STRING = os.environ.get("USERBOT_SESSION", "")
-FLIMFYBOX_BOT = "FlimfyBoxBot"
 CHANNEL_COOLDOWN = 3600
-FILE_DELAY_MIN, FILE_DELAY_MAX = 1, 2       # Fast burst: tiny gap between files in a batch
-BATCH_MIN, BATCH_MAX = 10, 20               # Files per burst batch
-BATCH_PAUSE_MIN, BATCH_PAUSE_MAX = 15, 30   # Cooldown between burst batches
-MAX_FILES_PER_RUN = 200                      # Total files to forward per hourly run (across ALL channels)
-MIN_MSG_GAP = 5                              # Min gap for text commands only
+FILE_DELAY_MIN = float(os.environ.get("INBOX_FILE_DELAY_MIN", "1.5"))
+FILE_DELAY_MAX = float(os.environ.get("INBOX_FILE_DELAY_MAX", "2.5"))
+BATCH_MIN = int(os.environ.get("INBOX_BATCH_SIZE", "15"))
+BATCH_MAX = int(os.environ.get("INBOX_BATCH_MAX", "20"))
+BATCH_PAUSE_MIN = float(os.environ.get("INBOX_BATCH_PAUSE_MIN", "10"))
+BATCH_PAUSE_MAX = float(os.environ.get("INBOX_BATCH_PAUSE_MAX", "20"))
+MAX_FILES_PER_RUN = int(os.environ.get("MAX_FILES_PER_RUN", "200"))
+MIN_MSG_GAP = 5
 _last_msg_time = 0.0
 is_paused = False
 _resume_event = None
 
-if not SESSION_STRING:
-    print("\n❌ USERBOT_SESSION not found in .env!")
-    print("   Pehle QR login karo: python qr_login.py\n")
-    sys.exit(1)
+client = None
 
-session_storage = StringSession(SESSION_STRING)
 
-client = TelegramClient(session_storage, API_ID, API_HASH,
-    device_model="Desktop", system_version="Windows 11", app_version="4.14.9")
+def _build_telethon_client():
+    if not SESSION_STRING:
+        return None
+    session_storage = StringSession(SESSION_STRING)
+    return TelegramClient(
+        session_storage,
+        API_ID,
+        API_HASH,
+        device_model="Desktop",
+        system_version="Windows 11",
+        app_version="4.14.9",
+    )
+
+
+if SESSION_STRING:
+    client = _build_telethon_client()
 
 # ── DB Setup ──
 def t2t_ensure_tables(conn):
@@ -87,15 +103,27 @@ def t2t_ensure_tables(conn):
     """)
     cur.execute("ALTER TABLE t2t_channels ADD COLUMN IF NOT EXISTS scan_exhausted BOOLEAN DEFAULT FALSE")
     cur.execute("ALTER TABLE t2t_channels ADD COLUMN IF NOT EXISTS pending_batch_id TEXT")
+    cur.execute("ALTER TABLE t2t_channels ADD COLUMN IF NOT EXISTS forward_to TEXT")
+    cur.execute("ALTER TABLE t2t_channels ADD COLUMN IF NOT EXISTS batch_mode TEXT DEFAULT 'normal'")
+    cur.execute("ALTER TABLE t2t_channels ADD COLUMN IF NOT EXISTS publish_mode TEXT DEFAULT 'post'")
     cur.execute("ALTER TABLE t2t_forward_log ADD COLUMN IF NOT EXISTS bot_batch_id TEXT")
     cur.execute("ALTER TABLE t2t_forward_log ADD COLUMN IF NOT EXISTS bot_message_id BIGINT")
+    cur.execute("ALTER TABLE t2t_forward_log ADD COLUMN IF NOT EXISTS inbox_chat_id BIGINT")
+    cur.execute("ALTER TABLE t2t_forward_log ADD COLUMN IF NOT EXISTS inbox_message_id BIGINT")
+    cur.execute("ALTER TABLE t2t_forward_log ADD COLUMN IF NOT EXISTS inbox_mode TEXT")
     conn.commit()
     cur.close()
 
-def t2t_add_channel(conn, link):
+def t2t_add_channel(conn, link, batch_mode="normal", publish_mode="post"):
     cur = conn.cursor()
+    mode = "batch18" if inbox_router.normalize_batch_mode(batch_mode) == "adult" else "normal"
+    pub = inbox_router.normalize_publish_mode(publish_mode)
     try:
-        cur.execute("INSERT INTO t2t_channels (channel_link) VALUES (%s) ON CONFLICT (channel_link) DO NOTHING RETURNING id", (link.strip(),))
+        cur.execute(
+            "INSERT INTO t2t_channels (channel_link, batch_mode, publish_mode) VALUES (%s, %s, %s) "
+            "ON CONFLICT (channel_link) DO NOTHING RETURNING id",
+            (link.strip(), mode, pub),
+        )
         conn.commit()
         r = cur.fetchone()
         cur.close()
@@ -114,8 +142,7 @@ def t2t_fetch_next_channel(conn):
             WITH candidate AS (
                 SELECT c.id, c.status
                 FROM t2t_channels AS c
-                WHERE c.pending_batch_id IS NULL
-                  AND (
+                WHERE (
                       c.status = 'pending'
                       OR (
                           c.status = 'done'
@@ -127,11 +154,6 @@ def t2t_fetch_next_channel(conn):
                           AND c.started_at IS NOT NULL
                           AND c.started_at < (CURRENT_TIMESTAMP - INTERVAL '2 hours')
                       )
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM t2t_forward_log AS f
-                      WHERE f.channel_id = c.id
-                        AND f.status IN ('awaiting_bot', 'sending')
                   )
                 ORDER BY
                     CASE c.status
@@ -149,6 +171,7 @@ def t2t_fetch_next_channel(conn):
             SET status = 'processing',
                 started_at = CURRENT_TIMESTAMP,
                 completed_at = CASE WHEN c.status = 'done' THEN NULL ELSE c.completed_at END,
+                pending_batch_id = NULL,
                 notes = CASE
                     WHEN c.status = 'processing' THEN 'Recovered stale userbot lease'
                     ELSE NULL
@@ -157,7 +180,8 @@ def t2t_fetch_next_channel(conn):
             WHERE c.id = candidate.id
             RETURNING c.id, c.channel_link, c.channel_id, c.channel_title,
                       c.last_forwarded_msg_id, c.total_files_found,
-                      c.total_files_forwarded
+                      c.total_files_forwarded, c.forward_to,
+                      COALESCE(c.batch_mode, 'normal'), COALESCE(c.publish_mode, 'post')
         """)
         row = cur.fetchone()
         conn.commit()
@@ -172,6 +196,9 @@ def t2t_fetch_next_channel(conn):
     return {
         "id": row[0], "link": row[1], "channel_id": row[2], "title": row[3],
         "last_msg_id": row[4], "found": row[5], "forwarded": row[6],
+        "forward_to": row[7],
+        "batch_mode": inbox_router.normalize_batch_mode(row[8]),
+        "publish_mode": inbox_router.normalize_publish_mode(row[9]),
     }
 
 def t2t_update_channel(conn, ch_id, **kwargs):
@@ -186,22 +213,37 @@ def t2t_update_channel(conn, ch_id, **kwargs):
     conn.commit()
     cur.close()
 
-def t2t_log_forward(conn, ch_id, msg_id, filename, file_size, status="awaiting_bot",
-                    bot_batch_id=None, bot_message_id=None):
+def t2t_log_forward(
+    conn,
+    ch_id,
+    msg_id,
+    filename,
+    file_size,
+    status="forwarded",
+    inbox_chat_id=None,
+    inbox_message_id=None,
+    inbox_mode=None,
+):
     """Persist a source-file checkpoint; callers must not send if this fails."""
     cur = conn.cursor()
     try:
-        cur.execute("""INSERT INTO t2t_forward_log
+        cur.execute(
+            """
+            INSERT INTO t2t_forward_log
                 (channel_id, original_msg_id, filename, file_size, status,
-                 bot_batch_id, bot_message_id)
-            VALUES (%s,%s,%s,%s,%s,%s,%s)
+                 inbox_chat_id, inbox_message_id, inbox_mode)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (channel_id, original_msg_id) DO UPDATE
-            SET filename = EXCLUDED.filename, file_size = EXCLUDED.file_size,
-                forwarded_at = CURRENT_TIMESTAMP, status = EXCLUDED.status,
-                bot_batch_id = EXCLUDED.bot_batch_id,
-                bot_message_id = EXCLUDED.bot_message_id""",
-            (ch_id, msg_id, filename, file_size, status,
-             bot_batch_id, bot_message_id))
+            SET filename = EXCLUDED.filename,
+                file_size = EXCLUDED.file_size,
+                forwarded_at = CURRENT_TIMESTAMP,
+                status = EXCLUDED.status,
+                inbox_chat_id = COALESCE(EXCLUDED.inbox_chat_id, t2t_forward_log.inbox_chat_id),
+                inbox_message_id = COALESCE(EXCLUDED.inbox_message_id, t2t_forward_log.inbox_message_id),
+                inbox_mode = COALESCE(EXCLUDED.inbox_mode, t2t_forward_log.inbox_mode)
+            """,
+            (ch_id, msg_id, filename, file_size, status, inbox_chat_id, inbox_message_id, inbox_mode),
+        )
         conn.commit()
         return True
     except Exception as e:
@@ -213,204 +255,37 @@ def t2t_log_forward(conn, ch_id, msg_id, filename, file_size, status="awaiting_b
 
 def t2t_is_already_forwarded(conn, ch_id, msg_id):
     cur = conn.cursor()
-    cur.execute("""SELECT 1 FROM t2t_forward_log
-                    WHERE channel_id=%s AND original_msg_id=%s
-                      AND status IN ('forwarded', 'awaiting_bot', 'sending', 'unrecoverable', 'needs_review')""",
-                (ch_id, msg_id))
+    cur.execute(
+        """
+        SELECT 1 FROM t2t_forward_log
+        WHERE channel_id = %s AND original_msg_id = %s
+          AND status IN ('forwarded', 'awaiting_inbox', 'sending', 'unrecoverable', 'needs_review')
+        """,
+        (ch_id, msg_id),
+    )
     r = cur.fetchone()
     cur.close()
     return r is not None
 
-def t2t_find_recent_main_batch(conn, bot_id):
-    """Return a recently active main-bot batch from the shared database."""
-    cur = conn.cursor()
-    try:
-        cur.execute(
-            """
-            SELECT b.id, b.kind, b.movie_id, m.title
-            FROM ingestion_batches AS b
-            LEFT JOIN movies AS m ON m.id = b.movie_id
-            WHERE b.status = 'collecting'
-              AND b.updated_at >= CURRENT_TIMESTAMP - INTERVAL '2 hours'
-              AND (b.bot_id = %s OR b.bot_id IS NULL)
-            ORDER BY b.updated_at DESC
-            LIMIT 1
-            """,
-            (bot_id,),
-        )
-        return cur.fetchone()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cur.close()
-
-def t2t_reconcile_batch(conn, ch_id, batch_id):
-    """Map the bot's durable item states back to source-channel messages."""
-    cur = conn.cursor()
-    try:
-        cur.execute("SELECT status FROM ingestion_batches WHERE id = %s", (batch_id,))
-        batch = cur.fetchone()
-        if not batch:
-            cur.execute(
-                "SELECT MIN(original_msg_id), "
-                "BOOL_OR(status IN ('sending', 'awaiting_bot', 'forwarded') "
-                "OR bot_message_id IS NOT NULL) "
-                "FROM t2t_forward_log WHERE channel_id = %s AND bot_batch_id = %s",
-                (ch_id, batch_id),
-            )
-            first_source_id, delivery_uncertain = cur.fetchone()
-            if delivery_uncertain:
-                cur.execute(
-                    "UPDATE t2t_forward_log SET status = 'needs_review' "
-                    "WHERE channel_id = %s AND bot_batch_id = %s "
-                    "AND (status IN ('sending', 'awaiting_bot', 'forwarded') "
-                    "OR bot_message_id IS NOT NULL)",
-                    (ch_id, batch_id),
-                )
-                cur.execute(
-                    "UPDATE t2t_channels SET status = 'failed', scan_exhausted = FALSE, "
-                    "pending_batch_id = NULL, completed_at = NULL, "
-                    "notes = 'Main-bot batch record missing after Telegram delivery; manual review required' "
-                    "WHERE id = %s",
-                    (ch_id,),
-                )
-                conn.commit()
-                return "needs_review"
-
-            retry_from = max(0, first_source_id - 1) if first_source_id else 0
-            cur.execute(
-                "UPDATE t2t_forward_log SET status = 'retryable' "
-                "WHERE channel_id = %s AND bot_batch_id = %s",
-                (ch_id, batch_id),
-            )
-            cur.execute(
-                "UPDATE t2t_channels SET status = 'pending', scan_exhausted = FALSE, "
-                "pending_batch_id = NULL, last_forwarded_msg_id = %s, "
-                "completed_at = NULL, notes = 'Main-bot checkpoint missing before any delivery; source files will be resent' "
-                "WHERE id = %s",
-                (retry_from, ch_id),
-            )
-            conn.commit()
-            return "retryable"
-        if batch[0] not in {"completed", "completed_with_errors", "failed"}:
-            return "pending"
-
-        cur.execute(
-            "SELECT source_message_id, state, error_class "
-            "FROM ingestion_batch_items WHERE batch_id = %s",
-            (batch_id,),
-        )
-        item_states = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
-        cur.execute(
-            "SELECT original_msg_id, bot_message_id, status FROM t2t_forward_log "
-            "WHERE channel_id = %s AND bot_batch_id = %s",
-            (ch_id, batch_id),
-        )
-        log_rows = cur.fetchall()
-
-        retryable_ids = []
-        review_ids = []
-        unrecoverable_ids = []
-        pending_ids = []
-        for original_msg_id, bot_message_id, log_status in log_rows:
-            item = item_states.get(bot_message_id) if bot_message_id else None
-            state, error_class = item if item else ("failed", None)
-            if log_status == "sending":
-                next_status = "needs_review"
-                review_ids.append(original_msg_id)
-            elif state in {"succeeded", "skipped"}:
-                next_status = "forwarded"
-            elif state == "failed" and error_class == "AmbiguousMovieIdentity":
-                next_status = "needs_review"
-                review_ids.append(original_msg_id)
-            elif state == "unrecoverable":
-                next_status = "unrecoverable"
-                unrecoverable_ids.append(original_msg_id)
-            elif state == "failed":
-                next_status = "retryable"
-                retryable_ids.append(original_msg_id)
-            else:
-                next_status = "awaiting_bot"
-                pending_ids.append(original_msg_id)
-            cur.execute(
-                "UPDATE t2t_forward_log SET status = %s "
-                "WHERE channel_id = %s AND original_msg_id = %s",
-                (next_status, ch_id, original_msg_id),
-            )
-
-        if pending_ids:
-            conn.commit()
-            return "pending"
-
-        if unrecoverable_ids or review_ids:
-            reason = "Main bot retained files for review or an uncertain storage outcome"
-            cur.execute(
-                "UPDATE t2t_channels SET status = 'failed', scan_exhausted = FALSE, "
-                "pending_batch_id = NULL, completed_at = NULL, notes = %s WHERE id = %s",
-                (reason, ch_id),
-            )
-            conn.commit()
-            return "needs_review" if review_ids else "unrecoverable"
-
-        if retryable_ids:
-            retry_from = max(0, min(retryable_ids) - 1)
-            cur.execute(
-                "UPDATE t2t_channels SET status = 'pending', scan_exhausted = FALSE, "
-                "pending_batch_id = NULL, last_forwarded_msg_id = %s, completed_at = NULL, "
-                "notes = 'Main bot did not save some files; they will be resent' "
-                "WHERE id = %s",
-                (retry_from, ch_id),
-            )
-            conn.commit()
-            return "retryable"
-
-        cur.execute("SELECT scan_exhausted FROM t2t_channels WHERE id = %s", (ch_id,))
-        channel = cur.fetchone()
-        if channel and channel[0]:
-            cur.execute(
-                "UPDATE t2t_channels SET status = 'done', pending_batch_id = NULL, "
-                "completed_at = CURRENT_TIMESTAMP, notes = NULL WHERE id = %s",
-                (ch_id,),
-            )
-        else:
-            cur.execute(
-                "UPDATE t2t_channels SET status = 'pending', pending_batch_id = NULL, "
-                "completed_at = NULL, notes = NULL WHERE id = %s",
-                (ch_id,),
-            )
-        conn.commit()
-        return "saved"
-    except Exception as e:
-        conn.rollback()
-        log.error(f"Main-bot checkpoint reconciliation failed ({type(e).__name__})")
-        return "unavailable"
-    finally:
-        cur.close()
-
 def t2t_reconcile_pending_batches(conn):
-    cur = conn.cursor()
-    try:
-        cur.execute(
-            "SELECT id, pending_batch_id FROM t2t_channels WHERE pending_batch_id IS NOT NULL "
-            "UNION "
-            "SELECT DISTINCT channel_id, bot_batch_id FROM t2t_forward_log "
-            "WHERE status IN ('awaiting_bot', 'sending') AND bot_batch_id IS NOT NULL"
+    """Reconcile any inbox deliveries against FlimfyBox-Bot's `channel_ingest_queue`."""
+    stats = inbox_router.reconcile_inbox_forward_log(conn)
+    if stats.get("checked"):
+        log.info(
+            "  🛰️ Reconciled inbox queue log: checked=%s confirmed=%s dead_letter=%s",
+            stats["checked"],
+            stats["confirmed"],
+            stats["dead_letter"],
         )
-        batches = cur.fetchall()
-    finally:
-        cur.close()
-    for ch_id, batch_id in batches:
-        result = t2t_reconcile_batch(conn, ch_id, batch_id)
-        if result not in {"pending", "saved", "missing", "unavailable"}:
-            log.warning(
-                "Main bot batch needs follow-up (channel_id=%s, batch_id=%s, state=%s)",
-                ch_id, batch_id, result,
-            )
+    return stats
 
 def t2t_get_all_channels(conn):
     cur = conn.cursor()
-    cur.execute("SELECT id, channel_link, channel_title, status, total_files_forwarded, last_forwarded_msg_id FROM t2t_channels ORDER BY id")
+    cur.execute(
+        "SELECT id, channel_link, channel_title, status, total_files_forwarded, "
+        "last_forwarded_msg_id, COALESCE(batch_mode, 'normal'), COALESCE(publish_mode, 'post') "
+        "FROM t2t_channels ORDER BY id"
+    )
     rows = cur.fetchall()
     cur.close()
     return rows
@@ -567,16 +442,19 @@ def register_commands():
     async def handle_addchannel(event):
         if OWNER_ID and event.sender_id != OWNER_ID:
             return
-        link = event.pattern_match.group(1).strip()
+        parts = event.pattern_match.group(1).strip().split()
+        link = parts[0]
+        mode = inbox_router.normalize_batch_mode(parts[1] if len(parts) > 1 else "normal")
+        pub_mode = inbox_router.normalize_publish_mode(parts[2] if len(parts) > 2 else "post")
         conn = db_utils.get_db_connection()
         if not conn:
             await event.reply("❌ DB connection failed")
             return
         t2t_ensure_tables(conn)
-        cid = t2t_add_channel(conn, link)
+        cid = t2t_add_channel(conn, link, batch_mode=mode, publish_mode=pub_mode)
         db_utils.close_db_connection(conn)
         if cid:
-            await event.reply(f"✅ Channel added (ID: {cid})\n`{link}`")
+            await event.reply(f"✅ Channel added (ID: {cid} | mode: `{mode}` | publish: `{pub_mode}`)\n`{link}`")
         else:
             await event.reply(f"⚠️ Channel already exists or error.\n`{link}`")
 
@@ -592,15 +470,17 @@ def register_commands():
         rows = t2t_get_all_channels(conn)
         db_utils.close_db_connection(conn)
         if not rows:
-            await event.reply("📭 No channels added yet.\nUse `/addchannel <link>`")
+            await event.reply("📭 No channels added yet.\nUse `/addchannel <link> [normal|adult] [post|silent]`")
             return
         icons = {"pending": "⏳", "processing": "🔄", "done": "✅", "failed": "❌", "paused": "⏸️"}
-        lines = ["📋 **T2T Channels:**\n"]
+        lines = ["📋 **T2T Source Channels (Private Inbox Pipeline):**\n"]
         for r in rows:
-            cid, link, title, status, fwd, last_id = r
+            cid, link, title, status, fwd, last_id, bmode, pmode = r
             icon = icons.get(status, "❓")
-            name = title or link[:30]
-            lines.append(f"{icon} `{cid}` | **{name}** | {status} | {fwd} files | last_msg: {last_id}")
+            mode_tag = "🔞" if inbox_router.normalize_batch_mode(bmode) == "adult" else "🎬"
+            pub_tag = "🔇" if inbox_router.normalize_publish_mode(pmode) == "silent" else "📢"
+            name = title or (link[:30] if link else str(cid))
+            lines.append(f"{icon}{mode_tag}{pub_tag} `{cid}` | **{name}** | {status} | {fwd} files | last_msg: {last_id}")
         await event.reply("\n".join(lines))
 
     @client.on(events.NewMessage(pattern=r'^/skipchannel$', incoming=True))
@@ -625,6 +505,10 @@ def register_commands():
         if OWNER_ID and event.sender_id != OWNER_ID:
             return
         status = "⏸️ PAUSED" if is_paused else "▶️ RUNNING"
+        inboxes = inbox_router.get_configured_inbox_channels()
+        normal_inbox = inboxes.get("normal") or "Not set"
+        archive_inbox = inboxes.get("normal_archive") or "Fallback to Normal"
+        adult_inbox = inboxes.get("adult") or "Not set"
         conn = db_utils.get_db_connection()
         if conn:
             t2t_ensure_tables(conn)
@@ -636,223 +520,270 @@ def register_commands():
             cur.execute("SELECT COUNT(*) FROM t2t_channels WHERE status='done'")
             done = cur.fetchone()[0]
             cur.close()
+            queue_summary = inbox_router.get_ingest_queue_summary(conn)
             db_utils.close_db_connection(conn)
+            queue_line = ""
+            if queue_summary is not None:
+                q_pending = queue_summary.get("pending", 0) + queue_summary.get("claimed", 0) + queue_summary.get("retry_wait", 0)
+                q_done = queue_summary.get("completed", 0)
+                q_dlq = queue_summary.get("dead_letter", 0)
+                queue_line = f"\n🛰️ DB Ingest Queue: active={q_pending} | completed={q_done} | dlq={q_dlq}"
             await event.reply(
-                f"📊 **T2T Status**\n\n"
+                f"📊 **T2T Status (Private Inbox Pipeline)**\n\n"
                 f"State: {status}\n"
-                f"Pending: {pending} | Processing: {processing} | Done: {done}")
+                f"📥 Normal Inbox: `{normal_inbox}`\n"
+                f"🔇 Archive Inbox: `{archive_inbox}`\n"
+                f"🔞 Adult Inbox: `{adult_inbox}`\n"
+                f"Sources — Pending: {pending} | Processing: {processing} | Done: {done}"
+                f"{queue_line}"
+            )
         else:
-            await event.reply(f"State: {status}\n❌ DB unavailable")
+            await event.reply(
+                f"State: {status}\n"
+                f"📥 Normal Inbox: `{normal_inbox}`\n"
+                f"🔇 Archive Inbox: `{archive_inbox}`\n"
+                f"🔞 Adult Inbox: `{adult_inbox}`\n"
+                f"❌ DB unavailable"
+            )
 
     log.info("  ✅ Owner commands registered")
 
-# ── Core T2T Logic ──
+# ── Core T2T Logic (Private Inbox / Storage Channel Pipeline) ──
 async def t2t_forward_channel_files(conn, channel_data, budget):
     """
-    Forward video files from a single channel to the bot.
-    budget: max files we can forward in this call (shared hourly quota).
-    Returns: number of files actually forwarded this call.
+    Deliver video files from a single source channel directly into the configured
+    Private Inbox / Storage Channel (`NORMAL_INBOX_CHANNEL_ID`, optional
+    `NORMAL_ARCHIVE_INBOX_CHANNEL_ID`, or `ADULT_INBOX_CHANNEL_ID`).
+    NO `/superbatch`, NO `/superdone`, NO bot PM coordination required.
     """
     ch_id = channel_data["id"]
-    link = channel_data["link"]
+    link = channel_data.get("link") or ""
     last_msg_id = channel_data["last_msg_id"] or 0
 
     if budget <= 0:
         return 0
 
-    # Resolve channel
     try:
-        entity = await client.get_entity(link)
-        title = getattr(entity, 'title', link)
+        stored_id = channel_data.get("channel_id")
+        if stored_id:
+            try:
+                entity = await inbox_router.resolve_telethon_channel_entity(client, stored_id, use_cache=False)
+            except Exception:
+                entity = await client.get_entity(link) if link else None
+        else:
+            entity = await client.get_entity(link)
+        if not entity:
+            raise ValueError("Source channel entity could not be resolved")
+        title = getattr(entity, "title", link or str(stored_id))
         resolved_id = entity.id
-        t2t_update_channel(conn, ch_id, channel_id=resolved_id, channel_title=title,
-                           status="processing", started_at=datetime.now())
-        log.info(f"  ✅ Channel resolved: {title} (ID: {resolved_id})")
+        t2t_update_channel(
+            conn,
+            ch_id,
+            channel_id=resolved_id,
+            channel_title=title,
+            status="processing",
+            started_at=datetime.now(),
+        )
+        log.info(f"  ✅ Source channel resolved: {title} (ID: {resolved_id})")
     except Exception as e:
-        log.error(f"  ❌ Cannot access channel '{link}': {e}")
+        log.error(f"  ❌ Cannot access source channel '{link}': {e}")
         t2t_update_channel(conn, ch_id, status="failed", notes=f"Access error: {str(e)[:200]}")
         return 0
 
-    # Get FlimfyBoxBot entity
-    try:
-        flimfy_bot = await client.get_entity(FLIMFYBOX_BOT)
-    except Exception as e:
-        log.error(f"  ❌ Cannot resolve @{FLIMFYBOX_BOT}: {e}")
-        t2t_update_channel(conn, ch_id, status="failed", notes=f"Bot resolve error: {e}")
-        return 0
+    inbox_target = inbox_router.resolve_inbox_target(channel_data)
+    if not inbox_target:
+        mode = inbox_router.normalize_batch_mode(channel_data.get("batch_mode"))
+        missing_var = "ADULT_INBOX_CHANNEL_ID" if mode == "adult" else "NORMAL_INBOX_CHANNEL_ID"
+        log.error(f"  ❌ No Private Inbox channel configured for mode='{mode}'. Set {missing_var} in .env.")
+        t2t_update_channel(conn, ch_id, status="pending", notes=f"Waiting for {missing_var} configuration")
+        return None
 
-    # Read the same DB state used by the main bot before asking it to open a batch.
-    # This avoids even sending a command while a recent manual collector owns uploads.
     try:
-        active_batch = t2t_find_recent_main_batch(conn, getattr(flimfy_bot, "id", None))
+        inbox_entity = await inbox_router.resolve_telethon_channel_entity(client, inbox_target.chat_ref)
     except Exception as e:
-        log.warning("  ⚠️ Shared main-bot batch state unavailable (%s); deferring channel", type(e).__name__)
+        log.error(f"  ❌ Cannot resolve {inbox_target.mode} inbox channel {inbox_target.chat_ref}: {e}")
         t2t_update_channel(
-            conn, ch_id, status="pending",
-            notes="Waiting for shared main-bot batch state",
+            conn,
+            ch_id,
+            status="pending",
+            notes=f"Inbox resolve error ({inbox_target.chat_ref}): {str(e)[:180]}",
         )
         return None
 
-    if active_batch:
-        active_id, active_kind, active_movie_id, active_title = active_batch
-        batch_label = active_title or active_kind or "batch"
-        log.info(
-            "  ⏸️ Main bot already has a collecting batch "
-            "(batch_id=%s, title=%s); deferring source channel",
-            active_id, batch_label,
-        )
-        t2t_update_channel(
-            conn, ch_id, status="pending",
-            notes=f"Waiting for main-bot batch {active_id} to finish",
-        )
-        return None
-
-    # Step 1: Start only after this exact /superbatch request is accepted.
-    log.info(f"  📤 Sending /superbatch to @{FLIMFYBOX_BOT}...")
-    try:
-        sb = await safe_send_message(flimfy_bot, "/superbatch")
-        if not sb:
-            raise RuntimeError("Telegram did not accept /superbatch")
-        start_reply = await _wait_for_correlated_bot_reply(
-            flimfy_bot,
-            sb,
-            timeout=60,
-            markers=(
-                "SUPER BATCH MODE ON",
-                "ANOTHER BATCH IS COLLECTING FILES",
-                "A NORMAL MOVIE BATCH IS ACTIVE",
-                "A SUPERBATCH IS ALREADY COLLECTING FILES",
-                "SUPERBATCH SESSION COULD NOT BE RESERVED",
-                "DURABLE CHECKPOINT WAS UNAVAILABLE",
-            ),
-        )
-    except Exception as e:
-        log.warning("  ⚠️ Main bot did not confirm batch start (%s)", type(e).__name__)
-        t2t_update_channel(conn, ch_id, status="pending", notes="Waiting for a confirmed main-bot batch start")
-        return None
-
-    start_text = str(getattr(start_reply, "raw_text", None) or getattr(start_reply, "message", "") or "")
-    start_upper = start_text.upper()
-    if "SUPER BATCH MODE ON" not in start_upper:
-        log.warning("  ⚠️ Main bot rejected SuperBatch: %s", start_text[:180])
-        t2t_update_channel(conn, ch_id, status="pending", notes="Main bot is busy; source channel will retry next run")
-        return None
-
-    batch_match = re.search(
-        r"\bBatch\s*ID\s*:\s*([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})",
-        start_text,
-        re.I,
+    inbox_chat_id = inbox_router.canonical_inbox_chat_id(inbox_entity, inbox_target.chat_ref)
+    inbox_title = getattr(inbox_entity, "title", str(inbox_target.chat_ref))
+    log.info(
+        f"  📥 Destination Private Inbox ({inbox_target.mode.upper()}/{inbox_target.publish_mode}): "
+        f"{inbox_title} ({inbox_chat_id or inbox_target.chat_ref})"
     )
-    if not batch_match:
-        log.error("  ❌ Main bot accepted SuperBatch but did not return a batch id")
-        t2t_update_channel(conn, ch_id, status="pending", notes="Main bot start acknowledgement had no batch id")
-        return None
-    batch_id = batch_match.group(1)
 
-    # Step 2: Iterate channel messages (oldest-first) — BURST BATCH MODE
     log.info(f"  📡 Scanning channel messages (from msg_id > {last_msg_id}) | Budget: {budget} files...")
     run_forwarded = 0
     total_forwarded = channel_data["forwarded"] or 0
     batch_count = 0
-    batch_size = random.randint(BATCH_MIN, BATCH_MAX)
+    batch_size = random.randint(min(BATCH_MIN, BATCH_MAX), max(BATCH_MIN, BATCH_MAX))
     files_in_batch = 0
     hit_limit = False
     channel_exhausted = True
     channel_error = None
     channel_error_permanent = False
+    had_retryable_failure = False
 
     try:
         async for message in client.iter_messages(entity, reverse=True, min_id=last_msg_id):
-            # Pause check
             if is_paused:
                 log.info("  ⏸️ Paused mid-channel. Saving progress...")
-                t2t_update_channel(conn, ch_id, last_forwarded_msg_id=last_msg_id,
-                                   total_files_forwarded=total_forwarded, status="pending")
+                t2t_update_channel(
+                    conn,
+                    ch_id,
+                    last_forwarded_msg_id=last_msg_id,
+                    total_files_forwarded=total_forwarded,
+                    status="pending",
+                )
                 await wait_for_resume()
                 t2t_update_channel(conn, ch_id, status="processing")
 
             if not is_video_file(message):
                 continue
 
-            # Dedup check
             if t2t_is_already_forwarded(conn, ch_id, message.id):
                 continue
 
             fname = get_filename(message)
             fsize = get_file_size(message)
-            size_mb = round(fsize / (1024*1024), 2) if fsize else 0
+            size_mb = round(fsize / (1024 * 1024), 2) if fsize else 0
 
-            # ── BURST SEND: tiny 1-2s delay between files within a batch ──
-            log.info(f"  📁 [ch:{run_forwarded+1} | budget left:{budget - run_forwarded}] {fname} ({size_mb} MB)")
-            await asyncio.sleep(random.uniform(FILE_DELAY_MIN, FILE_DELAY_MAX))
+            log.info(
+                f"  📁 [ch:{run_forwarded+1} | budget left:{budget - run_forwarded}] "
+                f"-> {inbox_target.mode} inbox: {fname} ({size_mb} MB)"
+            )
+            if run_forwarded > 0:
+                await asyncio.sleep(random.uniform(FILE_DELAY_MIN, FILE_DELAY_MAX))
 
-            # Record intent in the shared DB before Telegram can accept the file.
             if not t2t_log_forward(
-                conn, ch_id, message.id, fname, fsize,
-                "sending", batch_id, None,
+                conn,
+                ch_id,
+                message.id,
+                fname,
+                fsize,
+                status="sending",
+                inbox_chat_id=inbox_chat_id,
+                inbox_mode=inbox_target.mode,
             ):
                 channel_error = "Shared database could not checkpoint the source file"
                 channel_exhausted = False
                 break
 
-            try:
-                doc = message.media.document
-                caption = message.text or message.message or ""
-                sent = await safe_send_file(flimfy_bot, file=doc, caption=caption, force_document=False)
-                if sent:
-                    run_forwarded += 1
-                    total_forwarded += 1
-                    files_in_batch += 1
+            result = await inbox_router.deliver_message_to_inbox(
+                client,
+                inbox_entity,
+                message,
+                on_flood_wait=safety_check,
+            )
+
+            if result.ok:
+                run_forwarded += 1
+                total_forwarded += 1
+                files_in_batch += 1
+                if not had_retryable_failure:
                     last_msg_id = message.id
-                    if not t2t_log_forward(
-                        conn, ch_id, message.id, fname, fsize,
-                        "awaiting_bot", batch_id, getattr(sent, "id", None),
-                    ):
-                        channel_error = "Main bot received a file but its shared-DB link could not be saved"
-                        channel_exhausted = False
-                        break
-                    log.info(f"  ✅ Sent to main bot; awaiting DB checkpoint: {fname}")
-                else:
-                    if not t2t_log_forward(
-                        conn, ch_id, message.id, fname, fsize,
-                        "retryable", batch_id, None,
-                    ):
-                        channel_error = "Shared database could not record a failed send"
-                        channel_exhausted = False
-                        break
-                    log.warning(f"  ❌ Telegram could not send: {fname}")
-            except Exception as e:
-                log.error(f"  ❌ Error: {fname}: {type(e).__name__}")
                 if not t2t_log_forward(
-                    conn, ch_id, message.id, fname, fsize,
-                    "retryable", batch_id, None,
+                    conn,
+                    ch_id,
+                    message.id,
+                    fname,
+                    fsize,
+                    status="forwarded",
+                    inbox_chat_id=inbox_chat_id,
+                    inbox_message_id=result.message_id,
+                    inbox_mode=inbox_target.mode,
                 ):
-                    channel_error = "Shared database could not record a failed send"
+                    channel_error = "Inbox received a file but its DB checkpoint could not be updated"
                     channel_exhausted = False
                     break
+                log.info(f"  ✅ Delivered to {inbox_target.mode} inbox (msg_id={result.message_id}): {fname}")
+            elif result.status == "permanent_error":
+                err_lower = f"{result.error_type} {result.error_detail}".lower()
+                if any(
+                    tok in err_lower
+                    for tok in ("writeforbidden", "adminrequired", "channelprivate", "banned", "not enough rights", "have no rights")
+                ):
+                    t2t_log_forward(
+                        conn,
+                        ch_id,
+                        message.id,
+                        fname,
+                        fsize,
+                        status="retryable",
+                        inbox_chat_id=inbox_chat_id,
+                        inbox_mode=inbox_target.mode,
+                    )
+                    channel_error = f"Inbox permission error ({result.error_type}): {result.error_detail[:140]}"
+                    channel_exhausted = False
+                    break
+                t2t_log_forward(
+                    conn,
+                    ch_id,
+                    message.id,
+                    fname,
+                    fsize,
+                    status="unrecoverable",
+                    inbox_chat_id=inbox_chat_id,
+                    inbox_mode=inbox_target.mode,
+                )
+                log.warning(f"  ⚠️ Unrecoverable file skipped ({result.error_type}): {fname}")
+            elif result.status == "needs_review":
+                t2t_log_forward(
+                    conn,
+                    ch_id,
+                    message.id,
+                    fname,
+                    fsize,
+                    status="needs_review",
+                    inbox_chat_id=inbox_chat_id,
+                    inbox_mode=inbox_target.mode,
+                )
+                log.warning(f"  ⚠️ Ambiguous delivery outcome ({result.error_type}) marked needs_review: {fname}")
+            else:
+                had_retryable_failure = True
+                if not t2t_log_forward(
+                    conn,
+                    ch_id,
+                    message.id,
+                    fname,
+                    fsize,
+                    status="retryable",
+                    inbox_chat_id=inbox_chat_id,
+                    inbox_mode=inbox_target.mode,
+                ):
+                    channel_error = "Shared database could not record a retryable send"
+                    channel_exhausted = False
+                    break
+                log.warning(f"  🔁 Retryable send failure ({result.error_type}): {fname}")
 
-            # Save progress every 10 files
-            if run_forwarded % 10 == 0:
-                t2t_update_channel(conn, ch_id, last_forwarded_msg_id=last_msg_id,
-                                   total_files_forwarded=total_forwarded)
+            if run_forwarded > 0 and run_forwarded % 10 == 0:
+                t2t_update_channel(
+                    conn,
+                    ch_id,
+                    last_forwarded_msg_id=last_msg_id,
+                    total_files_forwarded=total_forwarded,
+                )
 
-            # ── BATCH PAUSE: after 10-20 files, take a 15-30s breather ──
             if files_in_batch >= batch_size:
                 pause_time = random.uniform(BATCH_PAUSE_MIN, BATCH_PAUSE_MAX)
                 batch_count += 1
                 log.info(f"  🔄 Batch #{batch_count} done ({files_in_batch} files). Cooling {pause_time:.0f}s...")
                 await asyncio.sleep(pause_time)
                 files_in_batch = 0
-                batch_size = random.randint(BATCH_MIN, BATCH_MAX)
+                batch_size = random.randint(min(BATCH_MIN, BATCH_MAX), max(BATCH_MIN, BATCH_MAX))
 
-            # ── BUDGET CAP: stop when hourly budget is used up ──
             if run_forwarded >= budget:
                 log.info(f"  🛑 Hourly budget ({budget} files) used up for this channel.")
                 hit_limit = True
                 channel_exhausted = False
                 break
 
-        if not hit_limit:
+        if not hit_limit and not channel_error and not had_retryable_failure:
             channel_exhausted = True
 
     except errors.ChannelPrivateError:
@@ -865,100 +796,49 @@ async def t2t_forward_channel_files(conn, channel_data, budget):
         channel_exhausted = False
         log.error(f"  ❌ Channel iteration error: {type(e).__name__}")
 
-    # Step 3: Close collection and wait only for durable acceptance.
-    # Long processing runs independently; item states are reconciled next cycle.
-    log.info(f"  📤 Sending /superdone to @{FLIMFYBOX_BOT}...")
-    await asyncio.sleep(random.uniform(3, 6))
-    try:
-        done_command = await safe_send_message(flimfy_bot, "/superdone")
-        if not done_command:
-            raise RuntimeError("Telegram did not accept /superdone")
-        close_reply = await _wait_for_correlated_bot_reply(
-            flimfy_bot,
-            done_command,
-            timeout=90,
-            markers=(
-                "ACCEPTED WITH",
-                "SUPER BATCH COMPLETED",
-                "KOI ACTIVE SUPERBATCH NAHI HAI",
-                "PROCESSING STOPPED UNEXPECTEDLY",
-            ),
-        )
-    except Exception as e:
-        log.warning("  ⚠️ Main bot did not confirm batch closure (%s)", type(e).__name__)
-        t2t_update_channel(
-            conn, ch_id, status="pending", scan_exhausted=channel_exhausted,
-            last_forwarded_msg_id=last_msg_id,
-            total_files_forwarded=total_forwarded,
-            pending_batch_id=batch_id,
-            notes=f"Awaiting main-bot confirmation for batch {batch_id}",
-        )
-        return run_forwarded if run_forwarded else None
-
-    close_text = str(getattr(close_reply, "raw_text", None) or getattr(close_reply, "message", "") or "")
-    close_upper = close_text.upper()
-    if "ACCEPTED WITH" not in close_upper and "SUPER BATCH COMPLETED" not in close_upper:
-        log.warning("  ⚠️ Main bot did not accept batch %s: %s", batch_id, close_text[:180])
-        t2t_update_channel(
-            conn, ch_id, status="pending", scan_exhausted=channel_exhausted,
-            last_forwarded_msg_id=last_msg_id,
-            total_files_forwarded=total_forwarded,
-            pending_batch_id=batch_id,
-            notes=f"Main bot did not confirm batch {batch_id}",
-        )
-        return None
-
-    t2t_update_channel(
-        conn, ch_id, status="pending", scan_exhausted=channel_exhausted,
-        last_forwarded_msg_id=last_msg_id,
-        total_files_forwarded=total_forwarded,
-        pending_batch_id=batch_id,
-        notes=f"Waiting for main-bot DB confirmation: {batch_id}",
-    )
-    batch_result = t2t_reconcile_batch(conn, ch_id, batch_id)
-    if batch_result in {"retryable", "needs_review", "unrecoverable"}:
-        log.warning("  ⚠️ Main-bot batch %s requires follow-up (%s)", batch_id, batch_result)
-        return None
-    if batch_result in {"missing", "unavailable"}:
-        log.warning("  ⚠️ Main-bot checkpoint is not readable for batch %s", batch_id)
-        return run_forwarded if run_forwarded else None
-    if batch_result == "pending":
-        # The pending log excludes this source channel while the bot processes it.
-        log.info("  ⏳ Main bot accepted %s; file checkpoints are still processing.", batch_id)
-        if channel_error:
-            t2t_update_channel(
-                conn, ch_id, status="pending", scan_exhausted=False,
-                pending_batch_id=batch_id,
-                last_forwarded_msg_id=last_msg_id,
-                total_files_forwarded=total_forwarded,
-                notes=channel_error,
-            )
-        return run_forwarded if run_forwarded else None
-
     if channel_error:
         t2t_update_channel(
-            conn, ch_id, status="failed" if channel_error_permanent else "pending",
-            scan_exhausted=False, pending_batch_id=None,
+            conn,
+            ch_id,
+            status="failed" if channel_error_permanent else "pending",
+            scan_exhausted=False,
+            pending_batch_id=None,
             last_forwarded_msg_id=last_msg_id,
-            total_files_forwarded=total_forwarded, notes=channel_error,
+            total_files_forwarded=total_forwarded,
+            notes=channel_error,
         )
         log.error("  ❌ Source scan stopped; saved file checkpoints are retained.")
         return None
 
     if channel_exhausted:
         t2t_update_channel(
-            conn, ch_id, status="done", completed_at=datetime.now(),
-            scan_exhausted=False, last_forwarded_msg_id=last_msg_id,
-            total_files_forwarded=total_forwarded, notes=None,
+            conn,
+            ch_id,
+            status="done",
+            completed_at=datetime.now(),
+            scan_exhausted=False,
+            pending_batch_id=None,
+            last_forwarded_msg_id=last_msg_id,
+            total_files_forwarded=total_forwarded,
+            notes=None,
         )
-        log.info(f"  🎉 Channel '{title}' saved and confirmed by main bot.")
+        log.info(
+            f"  🎉 Channel '{title}' delivered to {inbox_target.mode.upper()} Private Inbox "
+            f"(FlimfyBox-Bot DB queue auto-processes)."
+        )
     else:
         t2t_update_channel(
-            conn, ch_id, status="pending", completed_at=None,
-            scan_exhausted=False, last_forwarded_msg_id=last_msg_id,
-            total_files_forwarded=total_forwarded, notes=None,
+            conn,
+            ch_id,
+            status="pending",
+            completed_at=None,
+            scan_exhausted=False,
+            pending_batch_id=None,
+            last_forwarded_msg_id=last_msg_id,
+            total_files_forwarded=total_forwarded,
+            notes="Retryable send failure; will resume next cycle" if had_retryable_failure else None,
         )
-        log.info(f"  ⏸️ Channel '{title}' budget exhausted; will resume next cycle.")
+        log.info(f"  ⏸️ Channel '{title}' paused; will resume next cycle.")
 
     log.info(f"  📊 Channel total: {run_forwarded} sent | Lifetime: {total_forwarded}")
     return run_forwarded
@@ -975,10 +855,15 @@ def _seconds_until_next_hour():
 
 async def t2t_run_pipeline():
     global is_paused
+    inboxes = inbox_router.get_configured_inbox_channels()
     log.info(f"\n{'═'*58}")
-    log.info(f"  🤖 T2T PIPELINE — STRICT Clock Sync Mode")
-    log.info(f"  ⏰ Runs at the top of EVERY hour (XX:00)")
-    log.info(f"  📦 Hourly budget: {MAX_FILES_PER_RUN} files (shared across ALL channels)")
+    log.info("  🤖 T2T PIPELINE — Private Inbox / Storage Channel Mode")
+    log.info(f"  📥 Normal Inbox : {inboxes.get('normal') or 'NOT SET'}")
+    log.info(f"  🔇 Archive Inbox: {inboxes.get('normal_archive') or '(fallback to Normal Inbox)'}")
+    log.info(f"  🔞 Adult Inbox  : {inboxes.get('adult') or 'NOT SET'}")
+    log.info("  🛰️ Zero /superbatch or /superdone — FlimfyBox-Bot DB Queue auto-ingests")
+    log.info("  ⏰ Runs at the top of EVERY hour (XX:00)")
+    log.info(f"  📦 Hourly budget: {MAX_FILES_PER_RUN} files | Delay: {FILE_DELAY_MIN}-{FILE_DELAY_MAX}s")
     log.info(f"  📦 Batch: {BATCH_MIN}-{BATCH_MAX} files, then {BATCH_PAUSE_MIN}-{BATCH_PAUSE_MAX}s pause")
     log.info(f"{'═'*58}")
 
@@ -1110,8 +995,35 @@ async def safety_check():
         return True
 
 # ── Entry Point ──
+async def _verify_configured_inboxes():
+    inboxes = inbox_router.get_configured_inbox_channels()
+    if not inboxes.get("normal") and not inboxes.get("adult"):
+        log.warning(
+            "  ⚠️ Neither NORMAL_INBOX_CHANNEL_ID nor ADULT_INBOX_CHANNEL_ID is set! "
+            "Configure them in .env so files can be delivered to FlimfyBox's Private Inbox channels."
+        )
+        return
+    for mode, ref in inboxes.items():
+        if ref is None:
+            continue
+        try:
+            ent = await inbox_router.resolve_telethon_channel_entity(client, ref, use_cache=False)
+            title = getattr(ent, "title", str(ref))
+            log.info(f"  ✅ {mode.upper()} Private Inbox verified: {title} ({ref})")
+        except Exception as exc:
+            log.warning(f"  ⚠️ {mode.upper()} Private Inbox ({ref}) not yet accessible: {exc}")
+
+
 async def start_t2t_worker():
-    log.info("🤖 Starting T2T Userbot Worker...")
+    global client
+    if not SESSION_STRING:
+        print("\n❌ USERBOT_SESSION not found in .env!")
+        print("   Pehle QR login karo: python qr_login.py\n")
+        sys.exit(1)
+    if client is None:
+        client = _build_telethon_client()
+
+    log.info("🤖 Starting T2T Userbot Worker (Private Inbox Pipeline)...")
     await client.connect()
 
     if not await client.is_user_authorized():
@@ -1126,8 +1038,8 @@ async def start_t2t_worker():
 
     await asyncio.sleep(10)
     register_commands()
+    await _verify_configured_inboxes()
 
-    # Ensure tables exist on startup
     conn = db_utils.get_db_connection()
     if conn:
         t2t_ensure_tables(conn)

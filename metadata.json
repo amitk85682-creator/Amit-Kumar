@@ -1,0 +1,5 @@
+{
+  "name": "FlimfyBox UserBot",
+  "description": "Telegram Userbot channel forwarder and operations dashboard for FlimfyBox.",
+  "requestFramePermissions": []
+}

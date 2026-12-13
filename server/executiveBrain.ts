@@ -523,6 +523,7 @@ export async function runExecutiveBrainCycle(params: {
     const token = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
     const adminId = process.env.TELEGRAM_ADMIN_ID?.trim() || '';
     const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim() || '';
+    const groupId = process.env.TELEGRAM_GROUP_ID?.trim() || '';
 
     let executionOutcome: BrainDecisionLog['executionOutcome'] = 'waited';
     let outcomeDetail = 'Waiting for next 2-hour cycle.';
@@ -685,7 +686,7 @@ export async function runExecutiveBrainCycle(params: {
       state.queue = [draft, ...state.queue].slice(0, 30);
 
       // Dispatch based on mode (Full Autopilot vs 1-Tap Admin PM Approval)
-      if (state.mode === 'autopilot' && token && channelId) {
+      if (state.mode === 'autopilot' && token && (channelId || groupId)) {
         const isDbSpotlight = action === 'SPOTLIGHT_DB_MOVIE';
         const channelCaption = isDbSpotlight
           ? draft.caption
@@ -697,33 +698,67 @@ export async function runExecutiveBrainCycle(params: {
               ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
               : undefined;
 
-        const sent = await tgSendPhotoOrText({
-          token,
-          chatId: channelId,
-          caption: channelCaption,
-          draftId: isDbSpotlight ? undefined : draft.id,
-          imageUrl,
-          parseMode: draft.captionParseMode,
-          replyMarkup,
-        });
-
-        if (sent.ok) {
-          draft.status = 'published';
-          draft.publishedAt = new Date().toISOString();
-          draft.telegramDelivered = true;
-          draft.telegramPhotoMessageId = sent.messageId;
-
+        const dispatchOne = async (targetId: string, label: string) => {
+          if (!targetId) {
+            return { ok: false, messageId: undefined as number | undefined, pollOk: false, error: `${label} ID not set` };
+          }
+          const sent = await tgSendPhotoOrText({
+            token,
+            chatId: targetId,
+            caption: channelCaption,
+            draftId: isDbSpotlight ? undefined : draft.id,
+            imageUrl,
+            parseMode: draft.captionParseMode,
+            replyMarkup,
+          });
+          if (!sent.ok) {
+            return { ok: false, messageId: undefined as number | undefined, pollOk: false, error: sent.description || `${label} failed` };
+          }
           let pollOk = false;
           if (draft.pollQuestion && draft.pollOptions.length >= 2) {
             const pRes = await tgSendPollSafe({
               token,
-              chatId: channelId,
+              chatId: targetId,
               question: draft.pollQuestion,
               options: draft.pollOptions,
               replyToMessageId: sent.messageId,
             });
             pollOk = pRes.delivered;
           }
+          return { ok: true, messageId: sent.messageId, pollOk, error: undefined as string | undefined };
+        };
+
+        const [chRes, grpRes] = await Promise.all([
+          dispatchOne(channelId, 'Channel'),
+          groupId && groupId !== channelId
+            ? dispatchOne(groupId, 'Group')
+            : Promise.resolve({
+                ok: false,
+                messageId: undefined as number | undefined,
+                pollOk: false,
+                error: groupId ? 'Same as Channel ID' : 'TELEGRAM_GROUP_ID not set',
+              }),
+        ]);
+
+        draft.telegramChannelDelivered = chRes.ok;
+        draft.telegramChannelMessageId = chRes.messageId;
+        draft.telegramChannelError = chRes.error;
+        draft.telegramGroupDelivered = grpRes.ok;
+        draft.telegramGroupMessageId = grpRes.messageId;
+        draft.telegramGroupError = grpRes.error;
+
+        const chLine = chRes.ok
+          ? `📢 Channel (${channelId}): ✅ Posted${chRes.messageId ? ` (#${chRes.messageId})` : ''}${chRes.pollOk ? ' + Poll' : ''}`
+          : `📢 Channel (${channelId || 'unset'}): ❌ ${chRes.error || 'Failed'}`;
+        const grpLine = grpRes.ok
+          ? `💬 Group (${groupId}): ✅ Posted${grpRes.messageId ? ` (#${grpRes.messageId})` : ''}${grpRes.pollOk ? ' + Poll' : ''}`
+          : `💬 Group (${groupId || 'unset'}): ❌ ${grpRes.error || 'Failed'}`;
+
+        if (chRes.ok || grpRes.ok) {
+          draft.status = 'published';
+          draft.publishedAt = new Date().toISOString();
+          draft.telegramDelivered = true;
+          draft.telegramPhotoMessageId = chRes.messageId ?? grpRes.messageId;
 
           state.memory7d = recordMemory7d(state.memory7d, {
             kind:
@@ -736,31 +771,18 @@ export async function runExecutiveBrainCycle(params: {
             sourceUrl: draft.sourceUrl,
           });
 
-          try {
-            await maybeSendGroupBridgeTeaser({
-              state,
-              headline: draft.headline,
-              kicker: draft.kicker,
-              hasPoll: pollOk,
-              isHype: action === 'POST_BREAKING_NEWS' || action === 'SPOTLIGHT_DB_MOVIE',
-              channelMessageId: sent.messageId,
-            });
-          } catch {
-            // Non-fatal
-          }
-
           executionOutcome = 'published_channel';
-          outcomeDetail = `Autopilot published "${draft.headline}" live to channel${pollOk ? ' + poll' : ''}.`;
+          outcomeDetail = `${chLine} | ${grpLine}`;
 
           if (adminId) {
             await tgJson(token, 'sendMessage', {
               chat_id: adminId,
-              text: `🧠 Brain Autopilot Published (${action})\n\nSoch: ${reasoningHinglish}\n\n✅ Live on Channel: ${draft.headline}`,
+              text: `🧠 Brain Autopilot Published (${action})\n\nSoch: ${reasoningHinglish}\n\n${chLine}\n${grpLine}`,
             });
           }
         } else {
           executionOutcome = 'failed';
-          outcomeDetail = sent.description || 'Channel publish failed.';
+          outcomeDetail = `${chLine} | ${grpLine}`;
         }
       } else if (token && adminId) {
         // 1-Tap Admin PM Approval Preview WITH transparent Brain Thought!
@@ -777,7 +799,7 @@ export async function runExecutiveBrainCycle(params: {
               inline_keyboard: [
                 [{ text: '📤 Click Here To Download 📤', url: draft.downloadUrl }],
                 [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
-                [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${draft.id}` }],
+                [{ text: '✅ Approve & Post (Channel + Group)', callback_data: `approve:${draft.id}` }],
                 [
                   { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
                   { text: '❌ Skip', callback_data: `skip:${draft.id}` },
@@ -820,7 +842,7 @@ export async function runExecutiveBrainCycle(params: {
             imageUrl,
             replyMarkup: {
               inline_keyboard: [
-                [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${draft.id}` }],
+                [{ text: '✅ Approve & Post (Channel + Group)', callback_data: `approve:${draft.id}` }],
                 [
                   { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
                   { text: '❌ Skip', callback_data: `skip:${draft.id}` },

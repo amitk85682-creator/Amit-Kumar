@@ -383,6 +383,7 @@ export default function App() {
       const data = (await res.json()) as {
         item?: DraftItem;
         state?: WorkspaceState;
+        deliverySummary?: string;
         bridgeResult?: { sent?: boolean; buttonLabel?: string; skippedReason?: string };
         error?: string;
       };
@@ -390,14 +391,18 @@ export default function App() {
       setState(data.state);
 
       if (action === 'approve') {
-        const bridgeSuffix = data.bridgeResult?.sent
-          ? ` Group teaser also sent (${data.bridgeResult.buttonLabel || 'Join Channel'}).`
-          : '';
-        notify(
-          data.item?.telegramDelivered
-            ? `Published to Telegram channel WITH poster PNG via sendPhoto + follow-up poll.${bridgeSuffix}`
-            : 'Approved with PNG poster (configure TELEGRAM_BOT_TOKEN & TELEGRAM_CHANNEL_ID in Secrets to deliver live).'
-        );
+        if (data.deliverySummary) {
+          notify(
+            data.deliverySummary,
+            data.item?.telegramGroupError || data.item?.telegramChannelError ? 'error' : 'ok'
+          );
+        } else {
+          notify(
+            data.item?.telegramDelivered
+              ? 'Published to Channel + Group.'
+              : 'Approved (configure TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNEL_ID & TELEGRAM_GROUP_ID in Secrets to deliver live).'
+          );
+        }
       } else if (action === 'send_admin_pm') {
         notify('Poster PNG + caption + verified source + inline buttons sent to Telegram Admin PM.');
       } else if (action === 'regenerate' && data.item) {

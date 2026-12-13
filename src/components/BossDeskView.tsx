@@ -114,7 +114,9 @@ export function BossDeskView({
           </p>
           <p className="mt-1 text-xs text-zinc-500">
             {integrations.telegramConfigured
-              ? `sendPhoto → ${integrations.telegramChannelLabel}`
+              ? integrations.telegramGroupConfigured
+                ? `Channel + Group (${integrations.telegramGroupLabel})`
+                : `Channel only · Set TELEGRAM_GROUP_ID`
               : 'Telegram Bot API ready'}
           </p>
         </div>
@@ -386,9 +388,11 @@ export function BossDeskView({
                         }`}
                       >
                         {draft.status === 'published'
-                          ? draft.telegramDelivered
-                            ? 'Published via sendPhoto + Poll'
-                            : 'Approved (Telegram not configured)'
+                          ? draft.telegramChannelDelivered !== undefined || draft.telegramGroupDelivered !== undefined
+                            ? `Channel: ${draft.telegramChannelDelivered ? `OK${draft.telegramChannelMessageId ? ` #${draft.telegramChannelMessageId}` : ''}` : `Failed`} · Group: ${draft.telegramGroupDelivered ? `OK${draft.telegramGroupMessageId ? ` #${draft.telegramGroupMessageId}` : ''}` : draft.telegramGroupError ? `Failed` : 'Not sent'}`
+                            : draft.telegramDelivered
+                              ? 'Published via sendPhoto'
+                              : 'Approved (Telegram not configured)'
                           : draft.status === 'skipped'
                             ? 'Skipped'
                             : draft.adminPmSent
@@ -520,6 +524,21 @@ export function BossDeskView({
                             {formatPreviewCaptionText(draft.caption, draft.captionParseMode)}
                           </p>
 
+                          {(draft.telegramChannelError || draft.telegramGroupError) && (
+                            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900 space-y-1">
+                              {draft.telegramChannelError && (
+                                <p>
+                                  <strong>Channel Error:</strong> {draft.telegramChannelError}
+                                </p>
+                              )}
+                              {draft.telegramGroupError && (
+                                <p>
+                                  <strong>Group Error:</strong> {draft.telegramGroupError}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
                           {draft.downloadUrl && draft.downloadLabel && (
                             <div className="flex flex-wrap items-center gap-2 pt-1">
                               <a
@@ -602,7 +621,7 @@ export function BossDeskView({
                                 className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-rose-700 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
                               >
                                 <Check className="h-3.5 w-3.5" />
-                                {isBusy ? 'Uploading Poster...' : 'Approve & Post to Channel'}
+                                {isBusy ? 'Posting Channel + Group...' : 'Approve & Post (Channel + Group)'}
                               </button>
                               <button
                                 type="button"

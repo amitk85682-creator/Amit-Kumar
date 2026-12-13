@@ -53,6 +53,12 @@ export interface DraftItem {
   adminPmSent?: boolean;
   telegramDelivered?: boolean;
   telegramPhotoMessageId?: number;
+  telegramChannelDelivered?: boolean;
+  telegramChannelMessageId?: number;
+  telegramChannelError?: string;
+  telegramGroupDelivered?: boolean;
+  telegramGroupMessageId?: number;
+  telegramGroupError?: string;
   brainAction?: BrainActionType;
   brainReasoning?: string;
   downloadLabel?: string;
@@ -124,6 +130,10 @@ export interface IntegrationStatus {
   tmdbConfigured: boolean;
   telegramConfigured: boolean;
   telegramChannelLabel: string;
+  telegramGroupConfigured?: boolean;
+  telegramGroupLabel?: string;
+  telegramBotId?: string;
+  telegramBotUsername?: string;
   pgStateConfigured?: boolean;
   dashboardPasswordConfigured?: boolean;
 }

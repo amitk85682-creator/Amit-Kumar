@@ -20,7 +20,6 @@ import {
   getTodayIstDate,
   getTopMissingMovies,
   isTopicInMemory7d,
-  maybeSendGroupBridgeTeaser,
   recordGroupChatter24h,
   recordMemory7d,
   recordMissingMovieRequest,
@@ -365,10 +364,32 @@ async function publishDraftAutonomousToChannel(params: {
   state: WorkspaceState;
   draft: DraftItem;
   backdropUrl?: string;
-}): Promise<{ delivered: boolean; messageId?: number; pollDelivered: boolean; bridgeSent: boolean; error?: string }> {
-  const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim();
-  if (!channelId) {
-    return { delivered: false, pollDelivered: false, bridgeSent: false, error: 'TELEGRAM_CHANNEL_ID not configured.' };
+}): Promise<{
+  delivered: boolean;
+  messageId?: number;
+  pollDelivered: boolean;
+  bridgeSent: boolean;
+  channelOk: boolean;
+  channelMessageId?: number;
+  channelError?: string;
+  groupOk: boolean;
+  groupMessageId?: number;
+  groupError?: string;
+  dualReport: string;
+  error?: string;
+}> {
+  const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim() || '';
+  const groupId = process.env.TELEGRAM_GROUP_ID?.trim() || '';
+  if (!channelId && !groupId) {
+    return {
+      delivered: false,
+      pollDelivered: false,
+      bridgeSent: false,
+      channelOk: false,
+      groupOk: false,
+      dualReport: '📢 Channel: ❌ Not configured\n💬 Group: ❌ Not configured',
+      error: 'TELEGRAM_CHANNEL_ID and TELEGRAM_GROUP_ID not configured.',
+    };
   }
 
   const isDbSpotlight = params.draft.brainAction === 'SPOTLIGHT_DB_MOVIE';
@@ -378,68 +399,111 @@ async function publishDraftAutonomousToChannel(params: {
       : params.draft.downloadUrl && params.draft.downloadLabel
         ? { inline_keyboard: [[{ text: params.draft.downloadLabel, url: params.draft.downloadUrl }]] }
         : undefined;
+  const caption = buildAutonomousChannelCaption(params.draft);
+  const parseMode = isDbSpotlight ? 'HTML' : params.draft.captionParseMode;
 
-  const sent = await sendDraftVisualOrText({
-    token: params.token,
-    chatId: channelId,
-    draft: params.draft,
-    caption: buildAutonomousChannelCaption(params.draft),
-    backdropUrl: params.backdropUrl || params.draft.posterUrl,
-    parseMode: isDbSpotlight ? 'HTML' : params.draft.captionParseMode,
-    replyMarkup,
-  });
+  const sendToTarget = async (chatId: string, label: string) => {
+    if (!chatId) {
+      return { ok: false, messageId: undefined as number | undefined, pollDelivered: false, error: `${label} ID not set` };
+    }
+    const sent = await sendDraftVisualOrText({
+      token: params.token,
+      chatId,
+      draft: params.draft,
+      caption,
+      backdropUrl: params.backdropUrl || params.draft.posterUrl,
+      parseMode,
+      replyMarkup,
+    });
+    if (!sent.ok) {
+      return { ok: false, messageId: undefined as number | undefined, pollDelivered: false, error: sent.description || `${label} publish failed` };
+    }
+    let pollDelivered = false;
+    if (params.draft.pollQuestion && params.draft.pollOptions.length >= 2) {
+      const poll = await tgSendPollSafe({
+        token: params.token,
+        chatId,
+        question: params.draft.pollQuestion,
+        options: params.draft.pollOptions,
+        replyToMessageId: sent.messageId,
+      });
+      pollDelivered = poll.delivered;
+    }
+    return { ok: true, messageId: sent.messageId, pollDelivered, error: undefined as string | undefined };
+  };
 
-  if (!sent.ok) {
+  // Simultaneously post to BOTH Channel AND Group and capture BOTH responses
+  const [chRes, grpRes] = await Promise.all([
+    sendToTarget(channelId, 'Channel'),
+    groupId && groupId !== channelId
+      ? sendToTarget(groupId, 'Group')
+      : Promise.resolve({
+          ok: false,
+          messageId: undefined as number | undefined,
+          pollDelivered: false,
+          error: groupId ? 'Same as Channel ID' : 'TELEGRAM_GROUP_ID not set',
+        }),
+  ]);
+
+  const chLine = chRes.ok
+    ? `📢 Channel (${channelId}): ✅ Posted${chRes.messageId ? ` (#${chRes.messageId})` : ''}${chRes.pollDelivered ? ' + Poll' : ''}`
+    : `📢 Channel (${channelId || 'unset'}): ❌ ${chRes.error || 'Failed'}`;
+  const grpLine = grpRes.ok
+    ? `💬 Group (${groupId}): ✅ Posted${grpRes.messageId ? ` (#${grpRes.messageId})` : ''}${grpRes.pollDelivered ? ' + Poll' : ''}`
+    : `💬 Group (${groupId || 'unset'}): ❌ ${grpRes.error || 'Failed'}`;
+  const dualReport = `${chLine}\n${grpLine}`;
+
+  const anyDelivered = chRes.ok || grpRes.ok;
+  params.draft.telegramChannelDelivered = chRes.ok;
+  params.draft.telegramChannelMessageId = chRes.messageId;
+  params.draft.telegramChannelError = chRes.error;
+  params.draft.telegramGroupDelivered = grpRes.ok;
+  params.draft.telegramGroupMessageId = grpRes.messageId;
+  params.draft.telegramGroupError = grpRes.error;
+
+  if (!anyDelivered) {
     return {
       delivered: false,
       pollDelivered: false,
       bridgeSent: false,
-      error: sent.description || 'Channel publish failed.',
+      channelOk: false,
+      channelError: chRes.error,
+      groupOk: false,
+      groupError: grpRes.error,
+      dualReport,
+      error: dualReport,
     };
-  }
-
-  let pollDelivered = false;
-  if (params.draft.pollQuestion && params.draft.pollOptions.length >= 2) {
-    const poll = await tgSendPollSafe({
-      token: params.token,
-      chatId: channelId,
-      question: params.draft.pollQuestion,
-      options: params.draft.pollOptions,
-      replyToMessageId: sent.messageId,
-    });
-    pollDelivered = poll.delivered;
   }
 
   params.draft.status = 'published';
   params.draft.publishedAt = new Date().toISOString();
   params.draft.telegramDelivered = true;
-  params.draft.telegramPhotoMessageId = sent.messageId;
+  params.draft.telegramPhotoMessageId = chRes.messageId ?? grpRes.messageId;
 
   params.state.memory7d = recordMemory7d(params.state.memory7d, {
-    kind: params.draft.sourceCategory === 'trailer' ? 'trailer' : 'news',
+    kind:
+      params.draft.brainAction === 'SPOTLIGHT_DB_MOVIE'
+        ? 'movie_rec'
+        : params.draft.sourceCategory === 'trailer'
+          ? 'trailer'
+          : 'news',
     topic: params.draft.sourceTitle || params.draft.headline,
     sourceUrl: params.draft.sourceUrl,
   });
 
-  let bridgeSent = false;
-  try {
-    const bridge = await maybeSendGroupBridgeTeaser({
-      state: params.state,
-      headline: params.draft.headline,
-      kicker: params.draft.kicker,
-      hasPoll: Boolean(params.draft.pollQuestion && params.draft.pollOptions.length >= 2),
-      isHype:
-        params.draft.hypeStage !== 'standard' ||
-        params.draft.posterTheme === 'hype' ||
-        params.draft.posterTheme === 'festival',
-      channelMessageId: sent.messageId,
-    });
-    bridgeSent = bridge.sent;
-  } catch {
-    // Non-fatal
-  }
-
-  return { delivered: true, messageId: sent.messageId, pollDelivered, bridgeSent };
+  return {
+    delivered: true,
+    messageId: chRes.messageId ?? grpRes.messageId,
+    pollDelivered: chRes.pollDelivered || grpRes.pollDelivered,
+    bridgeSent: false,
+    channelOk: chRes.ok,
+    channelMessageId: chRes.messageId,
+    channelError: chRes.error,
+    groupOk: grpRes.ok,
+    groupMessageId: grpRes.messageId,
+    groupError: grpRes.error,
+    dualReport,
+  };
 }
 
 /**
@@ -545,7 +609,7 @@ export async function runAutonomousScoutAndDispatch(params: {
       saveWorkspace(state);
 
       if (pub.delivered) {
-        const summary = `🤖 Autopilot Published (${params.triggerLabel})\n\n${draft.headline}\nEngine: ${draft.engineUsed}${pub.pollDelivered ? '\n📊 Poll posted' : ''}${pub.bridgeSent ? '\n📣 Group teaser sent' : ''}`;
+        const summary = `🤖 Autopilot Published (${params.triggerLabel})\n\n${draft.headline}\nEngine: ${draft.engineUsed}\n\n${pub.dualReport}`;
         await tgJson(params.token, 'sendMessage', {
           chat_id: params.adminId,
           text: summary,
@@ -557,7 +621,7 @@ export async function runAutonomousScoutAndDispatch(params: {
     // Approval mode (or fallback if Autopilot channel post failed) -> 1-Tap Admin PM Preview
     const replyMarkup = {
       inline_keyboard: [
-        [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${draft.id}` }],
+        [{ text: '✅ Approve & Post (Channel + Group)', callback_data: `approve:${draft.id}` }],
         [
           { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
           { text: '❌ Skip', callback_data: `skip:${draft.id}` },
@@ -906,7 +970,7 @@ async function handleQueueApprovalCallback(params: {
   if (action === 'approve') {
     await tgJson(params.token, 'answerCallbackQuery', {
       callback_query_id: params.cqId,
-      text: 'Posting to Channel...',
+      text: 'Posting to Channel + Group...',
     });
     const pub = await publishDraftAutonomousToChannel({
       token: params.token,
@@ -914,14 +978,12 @@ async function handleQueueApprovalCallback(params: {
       draft: item,
     });
     if (!pub.delivered) {
-      await editPreviewNotice(`❌ Channel publish error: ${pub.error || 'Failed'}`);
+      await editPreviewNotice(`❌ Publish failed:\n${pub.dualReport}`);
       return;
     }
     state.queue[idx] = item;
     saveWorkspace(state);
-    const pollNote = pub.pollDelivered ? ' + follow-up poll' : '';
-    const bridgeNote = pub.bridgeSent ? '\n📣 Group teaser sent.' : '';
-    await editPreviewNotice(`✅ Posted live to Channel${pollNote}!${bridgeNote}`);
+    await editPreviewNotice(`✅ Publish Result:\n${pub.dualReport}`);
     return;
   }
 
@@ -971,7 +1033,7 @@ async function handleQueueApprovalCallback(params: {
                       [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
                     ]
                   : []),
-                [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${item.id}` }],
+                [{ text: '✅ Approve & Post (Channel + Group)', callback_data: `approve:${item.id}` }],
                 [
                   { text: '🔄 Regenerate', callback_data: `regen:${item.id}` },
                   { text: '❌ Skip', callback_data: `skip:${item.id}` },
@@ -1012,7 +1074,7 @@ async function handleQueueApprovalCallback(params: {
           caption: buildAutonomousAdminPmCaption(item),
           replyMarkup: {
             inline_keyboard: [
-              [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${item.id}` }],
+              [{ text: '✅ Approve & Post (Channel + Group)', callback_data: `approve:${item.id}` }],
               [
                 { text: '🔄 Regenerate', callback_data: `regen:${item.id}` },
                 { text: '❌ Skip', callback_data: `skip:${item.id}` },

@@ -616,7 +616,7 @@ export function ScheduleChannelsView({
                 </dd>
               </div>
               <div className="flex items-center justify-between py-3">
-                <dt className="font-medium text-zinc-800">Groq Free Tier (Llama 3.3 70B Primary)</dt>
+                <dt className="font-medium text-zinc-800">Groq Free Tier (Primary LLM)</dt>
                 <dd className={integrations.groqConfigured ? 'font-medium text-emerald-700' : 'text-zinc-500'}>
                   {integrations.groqConfigured ? 'Connected' : 'Optional · Using Gemini'}
                 </dd>
@@ -628,11 +628,37 @@ export function ScheduleChannelsView({
                 </dd>
               </div>
               <div className="flex items-center justify-between py-3">
-                <dt className="font-medium text-zinc-800">Official Telegram Bot API</dt>
-                <dd className={integrations.telegramConfigured ? 'font-medium text-emerald-700' : 'text-zinc-500'}>
+                <dt className="font-medium text-zinc-800">Telegram Bot Account</dt>
+                <dd className={integrations.telegramConfigured ? 'font-medium text-emerald-700 font-mono' : 'text-zinc-500'}>
+                  {integrations.telegramConfigured
+                    ? integrations.telegramBotUsername
+                      ? `@${integrations.telegramBotUsername}${integrations.telegramBotId ? ` · ${integrations.telegramBotId}` : ''}`
+                      : integrations.telegramBotId
+                        ? `Live · Bot ID ${integrations.telegramBotId}`
+                        : 'Live'
+                    : 'Configure TELEGRAM_BOT_TOKEN'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between py-3">
+                <dt className="font-medium text-zinc-800">Telegram Channel Target</dt>
+                <dd className={integrations.telegramConfigured ? 'font-medium text-emerald-700 font-mono' : 'text-zinc-500'}>
                   {integrations.telegramConfigured
                     ? `Live · ${integrations.telegramChannelLabel}`
-                    : 'Dashboard Preview Mode'}
+                    : 'Configure TELEGRAM_CHANNEL_ID'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between py-3">
+                <dt className="font-medium text-zinc-800">Telegram Group Target</dt>
+                <dd
+                  className={
+                    integrations.telegramGroupConfigured
+                      ? 'font-medium text-emerald-700 font-mono'
+                      : 'font-medium text-amber-700'
+                  }
+                >
+                  {integrations.telegramGroupConfigured
+                    ? `Live · ${integrations.telegramGroupLabel}`
+                    : 'Set TELEGRAM_GROUP_ID in Secrets'}
                 </dd>
               </div>
             </dl>

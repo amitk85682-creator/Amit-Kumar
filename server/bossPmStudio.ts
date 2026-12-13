@@ -177,6 +177,7 @@ async function tgSendPhotoUrlOrBytes(params: {
 }
 
 function buildStudioKeyboard(postId: string, rewriteLabel: string, allowRewrite = true) {
+  const row0 = [{ text: '🚀 Post to Channel + Group', callback_data: `boss_post:both:${postId}` }];
   const row1 = [
     { text: '📢 Post to Channel', callback_data: `boss_post:channel:${postId}` },
     { text: '💬 Post to Group', callback_data: `boss_post:group:${postId}` },
@@ -187,7 +188,7 @@ function buildStudioKeyboard(postId: string, rewriteLabel: string, allowRewrite 
         { text: '❌ Cancel', callback_data: `boss_post:cancel:${postId}` },
       ]
     : [{ text: '❌ Cancel', callback_data: `boss_post:cancel:${postId}` }];
-  return { inline_keyboard: [row1, row2] };
+  return { inline_keyboard: [row0, row1, row2] };
 }
 
 function buildDbMoviePreviewKeyboard(postId: string, watchUrl: string) {
@@ -195,6 +196,7 @@ function buildDbMoviePreviewKeyboard(postId: string, watchUrl: string) {
     inline_keyboard: [
       [{ text: '📤 Click Here To Download 📤', url: watchUrl }],
       [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
+      [{ text: '🚀 Post to Channel + Group', callback_data: `boss_post:both:${postId}` }],
       [
         { text: '📢 Post to Channel', callback_data: `boss_post:channel:${postId}` },
         { text: '💬 Post to Group', callback_data: `boss_post:group:${postId}` },
@@ -668,6 +670,75 @@ export async function handleBossPmStudioCallback(params: {
     return true;
   }
 
+  if (action === 'both') {
+    const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim() || '';
+    const groupId = process.env.TELEGRAM_GROUP_ID?.trim() || '';
+    if (!channelId && !groupId) {
+      await tgApi(params.token, 'answerCallbackQuery', {
+        callback_query_id: params.callbackQueryId,
+        text: 'Set TELEGRAM_CHANNEL_ID & TELEGRAM_GROUP_ID in Secrets first.',
+      });
+      return true;
+    }
+
+    await tgApi(params.token, 'answerCallbackQuery', {
+      callback_query_id: params.callbackQueryId,
+      text: 'Posting to Channel + Group simultaneously...',
+    });
+
+    const [channelRes, groupRes] = await Promise.all([
+      channelId
+        ? sendBossStudioPost({ token: params.token, chatId: channelId, post })
+        : Promise.resolve({
+            ok: false,
+            messageId: undefined as number | undefined,
+            description: 'TELEGRAM_CHANNEL_ID not set in Secrets',
+          }),
+      groupId
+        ? sendBossStudioPost({ token: params.token, chatId: groupId, post })
+        : Promise.resolve({
+            ok: false,
+            messageId: undefined as number | undefined,
+            description: 'TELEGRAM_GROUP_ID not set in Secrets',
+          }),
+    ]);
+
+    const chLine = `📢 Channel (${channelId || 'unset'}): ${
+      channelRes.ok
+        ? `✅ Posted (#${channelRes.messageId || 'ok'})`
+        : `❌ Failed: ${(channelRes.description || 'Telegram error').slice(0, 140)}`
+    }`;
+    const grLine = `💬 Group (${groupId || 'unset'}): ${
+      groupRes.ok
+        ? `✅ Posted (#${groupRes.messageId || 'ok'})`
+        : `❌ Failed: ${(groupRes.description || 'Telegram error').slice(0, 140)}`
+    }`;
+
+    if (channelRes.ok || groupRes.ok) {
+      delete store.posts[postId];
+      saveStudioStore(store);
+      try {
+        const state = loadWorkspace();
+        state.memory7d = recordMemory7d(state.memory7d, {
+          kind: post.kind === 'db_movie' ? 'movie_rec' : 'news',
+          topic: post.headline || post.bossPrompt.slice(0, 80),
+        });
+        saveWorkspace(state);
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const header =
+      channelRes.ok && groupRes.ok
+        ? '✅ Publish Result (Channel + Group):'
+        : channelRes.ok || groupRes.ok
+          ? '⚠️ Partial Publish Result:'
+          : '❌ Publish Failed:';
+    await finishPreview(`${header}\n${chLine}\n${grLine}`);
+    return true;
+  }
+
   if (action === 'channel' || action === 'group') {
     const targetChatId =
       action === 'channel'
@@ -692,8 +763,13 @@ export async function handleBossPmStudioCallback(params: {
       post,
     });
 
+    const targetLabel =
+      action === 'channel' ? `📢 Channel (${targetChatId})` : `💬 Group (${targetChatId})`;
+
     if (!sent.ok) {
-      await finishPreview(`❌ Publish failed: ${(sent.description || 'Telegram error').slice(0, 180)}`);
+      await finishPreview(
+        `${targetLabel}: ❌ Failed: ${(sent.description || 'Telegram error').slice(0, 180)}`
+      );
       return true;
     }
 
@@ -723,9 +799,7 @@ export async function handleBossPmStudioCallback(params: {
       }
     }
 
-    await finishPreview(
-      `✅ Posted live to ${action === 'channel' ? 'Channel' : 'Group'}!${bridgeNote}`
-    );
+    await finishPreview(`${targetLabel}: ✅ Posted (#${sent.messageId || 'ok'})${bridgeNote}`);
     return true;
   }
 

@@ -83,15 +83,23 @@ const PYTHON_BOT_MANIFEST: Array<{ name: string; role: string }> = [
 ];
 
 function getIntegrationStatus(channelHandle: string): IntegrationStatus {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim() || '';
+  const groupId = process.env.TELEGRAM_GROUP_ID?.trim() || '';
+  const botStatus = getAutonomousBotStatus();
+  const botIdPrefix = token.includes(':') ? token.split(':')[0].trim() : '';
+  const safeBotId = /^\d{5,15}$/.test(botIdPrefix) ? botIdPrefix : undefined;
+
   return {
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     groqConfigured: Boolean(process.env.GROQ_API_KEY?.trim()),
     tmdbConfigured: Boolean(process.env.TMDB_API_KEY?.trim()),
-    telegramConfigured: Boolean(
-      process.env.TELEGRAM_BOT_TOKEN?.trim() &&
-        (process.env.TELEGRAM_ADMIN_ID?.trim() || process.env.TELEGRAM_CHANNEL_ID?.trim())
-    ),
-    telegramChannelLabel: process.env.TELEGRAM_CHANNEL_ID?.trim() || channelHandle,
+    telegramConfigured: Boolean(token && (process.env.TELEGRAM_ADMIN_ID?.trim() || channelId || groupId)),
+    telegramChannelLabel: channelId || channelHandle,
+    telegramGroupConfigured: Boolean(token && groupId),
+    telegramGroupLabel: groupId || undefined,
+    telegramBotId: safeBotId,
+    telegramBotUsername: botStatus.botUsername || undefined,
     pgStateConfigured: isPgStateActive(),
     dashboardPasswordConfigured: Boolean(getEnvDashboardPassword()) || !getAuthMode().needsSetup,
   };
@@ -256,7 +264,7 @@ async function sendDraftToAdminPmForApproval(draft: DraftItem, posterBuffer: Buf
         : []),
       [
         {
-          text: '✅ Approve & Post to Channel',
+          text: '✅ Approve & Post (Channel + Group)',
           callback_data: `approve:${draft.id}`,
         },
       ],
@@ -368,15 +376,44 @@ async function telegramSendPollSafe(params: {
   return { delivered: false, error: first.error };
 }
 
+interface SingleChatDeliveryResult {
+  target: string;
+  delivered: boolean;
+  messageId?: number;
+  pollDelivered?: boolean;
+  pollError?: string;
+  error?: string;
+}
+
 async function publishDraftWithPhotoToChannel(
   draft: DraftItem,
   posterBuffer: Buffer | null
-): Promise<{ delivered: boolean; photoMessageId?: number; pollDelivered?: boolean; pollError?: string }> {
+): Promise<{
+  delivered: boolean;
+  photoMessageId?: number;
+  pollDelivered?: boolean;
+  pollError?: string;
+  channel: SingleChatDeliveryResult;
+  group: SingleChatDeliveryResult;
+  deliverySummary: string;
+}> {
   assertVerifiedLiveDraft(draft);
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
-  const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim();
-  if (!token || !channelId) {
-    return { delivered: false };
+  const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim() || '';
+  const groupId = process.env.TELEGRAM_GROUP_ID?.trim() || '';
+
+  if (!token || (!channelId && !groupId)) {
+    const empty: SingleChatDeliveryResult = {
+      target: '',
+      delivered: false,
+      error: 'TELEGRAM_BOT_TOKEN or target chat IDs not configured.',
+    };
+    return {
+      delivered: false,
+      channel: { ...empty, target: channelId },
+      group: { ...empty, target: groupId },
+      deliverySummary: 'Telegram Bot Token / Channel / Group IDs not configured.',
+    };
   }
 
   const isDbSpotlight = draft.brainAction === 'SPOTLIGHT_DB_MOVIE';
@@ -389,66 +426,113 @@ async function publishDraftWithPhotoToChannel(
         ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
         : undefined;
 
-  let messageId: number | undefined;
-  if (isDbSpotlight && draft.posterUrl) {
-    // Send the movie's clean original poster_url directly (NO square blurred padding!)
-    const orig = await fetchOriginalPosterBuffer(draft.posterUrl);
-    if (orig) {
-      const sent = await telegramSendPhotoMultipart({
-        token,
-        chatId: channelId,
-        posterBuffer: orig.buffer,
-        filename: `poster-${draft.id}.${orig.ext}`,
-        mimeType: orig.mime,
-        caption,
-        parseMode,
-        replyMarkup,
-      });
-      messageId = sent.messageId;
-    } else {
-      const sent = await telegramSendPhotoUrl({
-        token,
-        chatId: channelId,
-        photoUrl: draft.posterUrl,
-        caption,
-        parseMode,
-        replyMarkup,
-      });
-      messageId = sent.messageId;
+  // Fetch original poster bytes ONCE so both Channel and Group receive the exact same clean image simultaneously
+  const origPoster = isDbSpotlight && draft.posterUrl ? await fetchOriginalPosterBuffer(draft.posterUrl) : null;
+
+  const deliverToSingleChat = async (chatId: string, label: string): Promise<SingleChatDeliveryResult> => {
+    if (!chatId) {
+      return { target: '', delivered: false, error: `${label} ID not configured in Secrets.` };
     }
-  } else {
-    if (!posterBuffer) {
-      throw new Error('Poster PNG image is required before publishing to Telegram channel.');
+    try {
+      let messageId: number | undefined;
+      if (isDbSpotlight && draft.posterUrl) {
+        if (origPoster) {
+          const sent = await telegramSendPhotoMultipart({
+            token,
+            chatId,
+            posterBuffer: origPoster.buffer,
+            filename: `poster-${draft.id}.${origPoster.ext}`,
+            mimeType: origPoster.mime,
+            caption,
+            parseMode,
+            replyMarkup,
+          });
+          messageId = sent.messageId;
+        } else {
+          const sent = await telegramSendPhotoUrl({
+            token,
+            chatId,
+            photoUrl: draft.posterUrl,
+            caption,
+            parseMode,
+            replyMarkup,
+          });
+          messageId = sent.messageId;
+        }
+      } else {
+        if (!posterBuffer) {
+          return { target: chatId, delivered: false, error: 'Poster PNG image is required.' };
+        }
+        const sent = await telegramSendPhotoMultipart({
+          token,
+          chatId,
+          posterBuffer,
+          filename: `flimfybox-${draft.id}.png`,
+          caption,
+          parseMode,
+          replyMarkup,
+        });
+        messageId = sent.messageId;
+      }
+
+      let pollDelivered = false;
+      let pollError: string | undefined;
+      if (draft.pollQuestion && draft.pollOptions.length >= 2) {
+        const pollRes = await telegramSendPollSafe({
+          token,
+          chatId,
+          question: draft.pollQuestion,
+          options: draft.pollOptions,
+          replyToMessageId: messageId,
+          isAnonymous: true,
+        });
+        pollDelivered = pollRes.delivered;
+        pollError = pollRes.error;
+      }
+
+      return { target: chatId, delivered: true, messageId, pollDelivered, pollError };
+    } catch (err) {
+      return {
+        target: chatId,
+        delivered: false,
+        error: err instanceof Error ? err.message.slice(0, 220) : `${label} sendPhoto failed.`,
+      };
     }
-    const sent = await telegramSendPhotoMultipart({
-      token,
-      chatId: channelId,
-      posterBuffer,
-      filename: `flimfybox-${draft.id}.png`,
-      caption,
-      parseMode,
-      replyMarkup,
-    });
-    messageId = sent.messageId;
+  };
+
+  // Deliver to BOTH Channel and Group at the exact same time and capture BOTH responses
+  const [channelRes, groupRes] = await Promise.all([
+    deliverToSingleChat(channelId, 'Channel'),
+    groupId && groupId !== channelId
+      ? deliverToSingleChat(groupId, 'Group')
+      : Promise.resolve<SingleChatDeliveryResult>({
+          target: groupId,
+          delivered: false,
+          error: groupId ? 'Same as Channel ID' : 'TELEGRAM_GROUP_ID not set in Secrets.',
+        }),
+  ]);
+
+  const chPart = channelRes.delivered
+    ? `Channel (${channelId}): ✅ Posted${channelRes.messageId ? ` #${channelRes.messageId}` : ''}${channelRes.pollDelivered ? ' + Poll' : ''}`
+    : `Channel (${channelId || 'unset'}): ❌ ${channelRes.error || 'Failed'}`;
+  const grpPart = groupRes.delivered
+    ? `Group (${groupId}): ✅ Posted${groupRes.messageId ? ` #${groupRes.messageId}` : ''}${groupRes.pollDelivered ? ' + Poll' : ''}`
+    : `Group (${groupId || 'unset'}): ❌ ${groupRes.error || 'Failed'}`;
+  const deliverySummary = `${chPart} | ${grpPart}`;
+
+  if (!channelRes.delivered && !groupRes.delivered) {
+    throw new Error(deliverySummary);
   }
 
-  // Send poll right after as a reply/follow-up (non-fatal if poll fails so photo never double-posts!)
-  let pollDelivered = false;
-  let pollError: string | undefined;
-  if (draft.pollQuestion && draft.pollOptions.length >= 2) {
-    const pollRes = await telegramSendPollSafe({
-      token,
-      chatId: channelId,
-      question: draft.pollQuestion,
-      options: draft.pollOptions,
-      replyToMessageId: messageId,
-      isAnonymous: true,
-    });
-    pollDelivered = pollRes.delivered;
-    pollError = pollRes.error;
-  }
-
-  return { delivered: true, photoMessageId: messageId, pollDelivered, pollError };
+  return {
+    delivered: channelRes.delivered || groupRes.delivered,
+    photoMessageId: channelRes.messageId ?? groupRes.messageId,
+    pollDelivered: Boolean(channelRes.pollDelivered || groupRes.pollDelivered),
+    pollError: channelRes.pollError || groupRes.pollError,
+    channel: channelRes,
+    group: groupRes,
+    deliverySummary,
+  };
 }
 
 async function sendBossBriefToAdminPm(briefContent: string): Promise<boolean> {
@@ -1175,6 +1259,12 @@ async function startServer() {
           item.publishedAt = new Date().toISOString();
           item.telegramDelivered = pub.delivered;
           item.telegramPhotoMessageId = pub.photoMessageId;
+          item.telegramChannelDelivered = pub.channel.delivered;
+          item.telegramChannelMessageId = pub.channel.messageId;
+          item.telegramChannelError = pub.channel.error;
+          item.telegramGroupDelivered = pub.group.delivered;
+          item.telegramGroupMessageId = pub.group.messageId;
+          item.telegramGroupError = pub.group.error;
           publishedByAutopilot = true;
 
           state.memory7d = recordMemory7d(state.memory7d, {
@@ -1182,24 +1272,6 @@ async function startServer() {
             topic: item.sourceTitle || item.headline,
             sourceUrl: item.sourceUrl,
           });
-
-          if (pub.delivered) {
-            try {
-              bridgeResult = await maybeSendGroupBridgeTeaser({
-                state,
-                headline: item.headline,
-                kicker: item.kicker,
-                hasPoll: Boolean(item.pollQuestion && item.pollOptions.length >= 2),
-                isHype:
-                  item.hypeStage !== 'standard' ||
-                  item.posterTheme === 'hype' ||
-                  item.posterTheme === 'festival',
-                channelMessageId: pub.photoMessageId,
-              });
-            } catch {
-              // Non-fatal: bridge teaser errors never fail channel publish
-            }
-          }
         }
       }
 
@@ -1238,6 +1310,7 @@ async function startServer() {
       };
 
       let bridgeResult: Awaited<ReturnType<typeof maybeSendGroupBridgeTeaser>> | undefined;
+      let deliverySummary: string | undefined;
 
       if (action === 'approve') {
         assertVerifiedLiveDraft(item);
@@ -1256,7 +1329,7 @@ async function startServer() {
 
           if (!posterBuffer) {
             res.status(400).json({
-              error: 'Poster PNG image is required before publishing to Telegram channel (text-only publishing is blocked).',
+              error: 'Poster PNG image is required before publishing to Telegram (text-only publishing is blocked).',
             });
             return;
           }
@@ -1268,6 +1341,13 @@ async function startServer() {
           item.publishedAt = new Date().toISOString();
           item.telegramDelivered = pub.delivered;
           item.telegramPhotoMessageId = pub.photoMessageId;
+          item.telegramChannelDelivered = pub.channel.delivered;
+          item.telegramChannelMessageId = pub.channel.messageId;
+          item.telegramChannelError = pub.channel.error;
+          item.telegramGroupDelivered = pub.group.delivered;
+          item.telegramGroupMessageId = pub.group.messageId;
+          item.telegramGroupError = pub.group.error;
+          deliverySummary = pub.deliverySummary;
 
           state.memory7d = recordMemory7d(state.memory7d, {
             kind:
@@ -1279,25 +1359,6 @@ async function startServer() {
             topic: item.sourceTitle || item.headline,
             sourceUrl: item.sourceUrl,
           });
-
-          if (pub.delivered) {
-            try {
-              bridgeResult = await maybeSendGroupBridgeTeaser({
-                state,
-                headline: item.headline,
-                kicker: item.kicker,
-                hasPoll: Boolean(item.pollQuestion && item.pollOptions.length >= 2),
-                isHype:
-                  item.hypeStage !== 'standard' ||
-                  item.posterTheme === 'hype' ||
-                  item.posterTheme === 'festival' ||
-                  item.brainAction === 'SPOTLIGHT_DB_MOVIE',
-                channelMessageId: pub.photoMessageId,
-              });
-            } catch {
-              // Non-fatal: bridge teaser errors never fail channel publish
-            }
-          }
         } catch (err) {
           res.status(502).json({
             error: err instanceof Error ? err.message : 'Telegram Bot API sendPhoto failed.',
@@ -1423,7 +1484,7 @@ async function startServer() {
 
       state.queue[idx] = item;
       saveWorkspace(state);
-      res.json({ item, state: sanitizeStateForClient(state), bridgeResult });
+      res.json({ item, state: sanitizeStateForClient(state), bridgeResult, deliverySummary });
     } catch (error) {
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Failed to process draft action.',

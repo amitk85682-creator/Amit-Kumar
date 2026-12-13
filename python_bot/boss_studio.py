@@ -15,6 +15,7 @@ Capabilities:
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import html
 import io
@@ -135,6 +136,7 @@ def _build_studio_keyboard(
     allow_rewrite: bool = True,
     rewrite_label: str = "🔄 Rewrite Funnier",
 ) -> InlineKeyboardMarkup:
+    row0 = [InlineKeyboardButton("🚀 Post to Channel + Group", callback_data=f"boss_post:both:{post_id}")]
     row1 = [
         InlineKeyboardButton("📢 Post to Channel", callback_data=f"boss_post:channel:{post_id}"),
         InlineKeyboardButton("💬 Post to Group", callback_data=f"boss_post:group:{post_id}"),
@@ -143,7 +145,7 @@ def _build_studio_keyboard(
     if allow_rewrite:
         row2.append(InlineKeyboardButton(rewrite_label, callback_data=f"boss_post:rewrite:{post_id}"))
     row2.append(InlineKeyboardButton("❌ Cancel", callback_data=f"boss_post:cancel:{post_id}"))
-    return InlineKeyboardMarkup([row1, row2])
+    return InlineKeyboardMarkup([row0, row1, row2])
 
 
 FLIMFYBOX_CHANNEL_URL = "https://t.me/FlimfyBoxx"
@@ -165,6 +167,7 @@ def _build_db_movie_preview_keyboard(post_id: str, watch_url: str) -> InlineKeyb
     if watch_url:
         rows.append([InlineKeyboardButton("📤 Click Here To Download 📤", url=watch_url)])
         rows.append([InlineKeyboardButton("Join Channel", url=FLIMFYBOX_CHANNEL_URL)])
+    rows.append([InlineKeyboardButton("🚀 Post to Channel + Group", callback_data=f"boss_post:both:{post_id}")])
     rows.append(
         [
             InlineKeyboardButton("📢 Post to Channel", callback_data=f"boss_post:channel:{post_id}"),
@@ -801,6 +804,69 @@ async def handle_boss_studio_callback(update: Update, context: ContextTypes.DEFA
         await _finish_preview_message("❌ Cancelled. Agla idea bhejo jab ready ho, Boss!")
         return
 
+    if action == "both":
+        channel_id = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+        group_id = os.getenv("TELEGRAM_GROUP_ID", "").strip()
+        if not channel_id and not group_id:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text="Set TELEGRAM_CHANNEL_ID and TELEGRAM_GROUP_ID in your .env file before posting.",
+            )
+            return
+
+        async def _send_safe(target_id: str, missing_label: str) -> tuple[bool, int | None, str]:
+            if not target_id:
+                return False, None, f"{missing_label} not set in .env"
+            try:
+                mid = await _send_post_object(
+                    context.bot,
+                    chat_id=target_id,
+                    post=post,
+                    send_poll_followup=True,
+                )
+                return True, mid, ""
+            except Exception as exc:
+                return False, None, str(exc)[:140]
+
+        (ch_ok, ch_mid, ch_err), (gr_ok, gr_mid, gr_err) = await asyncio.gather(
+            _send_safe(channel_id, "TELEGRAM_CHANNEL_ID"),
+            _send_safe(group_id, "TELEGRAM_GROUP_ID"),
+        )
+
+        ch_line = (
+            f"📢 Channel ({channel_id or 'unset'}): "
+            + (f"✅ Posted (#{ch_mid})" if ch_ok else f"❌ Failed: {ch_err}")
+        )
+        gr_line = (
+            f"💬 Group ({group_id or 'unset'}): "
+            + (f"✅ Posted (#{gr_mid})" if gr_ok else f"❌ Failed: {gr_err}")
+        )
+
+        if ch_ok or gr_ok:
+            posts.pop(post_id, None)
+            _save_studio_posts(posts)
+            try:
+                from telegram_boss import _load_state as _load_bot_state, _save_state as _save_bot_state
+
+                bot_state = _load_bot_state()
+                topic_text = post.headline or post.boss_prompt or post.caption[:80]
+                bot_state["memory_7d"] = record_memory_7d(
+                    bot_state.get("memory_7d"),
+                    kind="movie_rec" if post.kind == "db_movie" else "news",
+                    topic=topic_text,
+                )
+                _save_bot_state(bot_state)
+            except Exception:
+                pass
+
+        header = (
+            "✅ Publish Result (Channel + Group):"
+            if (ch_ok and gr_ok)
+            else ("⚠️ Partial Publish Result:" if (ch_ok or gr_ok) else "❌ Publish Failed:")
+        )
+        await _finish_preview_message(f"{header}\n{ch_line}\n{gr_line}")
+        return
+
     if action in ("channel", "group"):
         target_env = "TELEGRAM_CHANNEL_ID" if action == "channel" else "TELEGRAM_GROUP_ID"
         target_chat_id = os.getenv(target_env, "").strip()
@@ -811,12 +877,18 @@ async def handle_boss_studio_callback(update: Update, context: ContextTypes.DEFA
             )
             return
 
-        sent_msg_id = await _send_post_object(
-            context.bot,
-            chat_id=target_chat_id,
-            post=post,
-            send_poll_followup=True,
-        )
+        dest_label = f"📢 Channel ({target_chat_id})" if action == "channel" else f"💬 Group ({target_chat_id})"
+        try:
+            sent_msg_id = await _send_post_object(
+                context.bot,
+                chat_id=target_chat_id,
+                post=post,
+                send_poll_followup=True,
+            )
+        except Exception as exc:
+            await _finish_preview_message(f"{dest_label}: ❌ Failed: {str(exc)[:160]}")
+            return
+
         posts.pop(post_id, None)
         _save_studio_posts(posts)
 
@@ -847,8 +919,7 @@ async def handle_boss_studio_callback(update: Update, context: ContextTypes.DEFA
             except Exception:
                 pass
 
-        dest_label = f"Channel ({target_chat_id})" if action == "channel" else f"Group ({target_chat_id})"
-        await _finish_preview_message(f"✅ Posted live to {dest_label}!{bridge_note}")
+        await _finish_preview_message(f"{dest_label}: ✅ Posted (#{sent_msg_id}){bridge_note}")
         return
 
     if action == "rewrite":
@@ -860,7 +931,7 @@ async def handle_boss_studio_callback(update: Update, context: ContextTypes.DEFA
                 funnier=True,
                 previous_caption=post.caption,
             )
-            post.caption = fresh.caption
+            post.caption = _clean_one_line_hinglish_hook(fresh.caption, post.headline)
             rewrite_btn_label = "🔄 Rewrite"
         elif post.kind == "media":
             fresh = await create_caption_for_boss_media(

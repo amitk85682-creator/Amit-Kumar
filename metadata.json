@@ -1,0 +1,6 @@
+{
+  "name": "FlimfyBox AI Media Team",
+  "description": "24/7 zero-cost proactive multi-agent AI media team for Telegram movie and entertainment channels with live Scout, Hinglish Creative Director, Poster Studio, Community Movie-Dost, and Boss Control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

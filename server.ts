@@ -1,0 +1,1390 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { createServer as createViteServer } from 'vite';
+import {
+  generateCreativeDraft,
+  generateDailyBossBrief,
+  generateMovieDostReply,
+} from './server/ai.ts';
+import {
+  extractPublicTelegramHandle,
+  runLiveScout,
+  verifyPublicTelegramChannel,
+} from './server/scout.ts';
+import { runFullRealMonitorReport } from './server/monitor.ts';
+import {
+  getRecentMovieRecs7d,
+  getTodayIstDate,
+  isTopicInMemory7d,
+  maybeSendGroupBridgeTeaser,
+  normalizeGroupBridge,
+  pruneMemory7d,
+  recordGroupChatter24h,
+  recordMemory7d,
+  recordMissingMovieRequest,
+} from './server/memoryBridge.ts';
+import { runExecutiveBrainCycle } from './server/executiveBrain.ts';
+import { handleBossPmTextMessage } from './server/bossPmStudio.ts';
+import {
+  getAutonomousBotStatus,
+  handleAdminPmCommand,
+  startUnifiedTelegramBotAndScheduler,
+} from './server/autonomousBot.ts';
+import {
+  checkLoginRateLimit,
+  claimFirstRunDashboardPassword,
+  clearLoginFailures,
+  clearSessionCookie,
+  getAuthMode,
+  getEnvDashboardPassword,
+  isRequestAuthenticated,
+  recordLoginFailure,
+  requireDashboardAuth,
+  setSessionCookie,
+  verifyDashboardPassword,
+} from './server/auth.ts';
+import {
+  initStateStore,
+  isPgStateActive,
+  loadDraftPosterPng,
+  loadWorkspace,
+  sanitizeStateForClient,
+  saveDraftPosterPng,
+  saveWorkspace,
+} from './server/store.ts';
+import type { DraftItem, IntegrationStatus, PythonBotFile } from './src/types.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const TELEGRAM_HANDLE_RE = /^[A-Za-z0-9_]{4,32}$/;
+
+const PYTHON_BOT_MANIFEST: Array<{ name: string; role: string }> = [
+  { name: 'main.py', role: '24/7 Runner, Boss PM Studio, Group Listener & Job Queue Scheduler' },
+  { name: 'boss_studio.py', role: 'Boss PM Command & Instant Post Studio (Free-form, Media, /raw, Target Buttons)' },
+  { name: 'scout.py', role: 'Agent 1 · Live RSS, YouTube RSS, TMDB & Public t.me/s Scraper' },
+  { name: 'festivals.py', role: 'Real Today IST Date Indian Festival & Weekend Check' },
+  { name: 'memory_bridge.py', role: '7-Day No-Repeat Memory & Group -> Channel Auto Bridge (1-2/day IST)' },
+  { name: 'creative_director.py', role: 'Agent 2A · Groq Llama 3.3 70B Primary + Gemini Free Fallback' },
+  { name: 'poster_studio.py', role: 'Agent 2B · Local Python Pillow 1080×1350 FlimfyBox Poster Studio' },
+  { name: 'community_dost.py', role: 'Agent 3 · Hinglish Cinema-Buff Group Friend + Zero-Cost Spam Filter' },
+  { name: 'telegram_boss.py', role: 'Agent 4 · Strict 1-Tap Admin PM Approval, /status & Group Monitor' },
+  { name: 'requirements.txt', role: 'Zero-cost Python package list' },
+  { name: '.env.example', role: 'Environment variables template (BotFather, Groq, Gemini, TMDB)' },
+  { name: 'README.md', role: '₹0/month setup guide + BotFather Group Privacy OFF + Boss PM Studio' },
+];
+
+function getIntegrationStatus(channelHandle: string): IntegrationStatus {
+  return {
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    groqConfigured: Boolean(process.env.GROQ_API_KEY?.trim()),
+    tmdbConfigured: Boolean(process.env.TMDB_API_KEY?.trim()),
+    telegramConfigured: Boolean(
+      process.env.TELEGRAM_BOT_TOKEN?.trim() &&
+        (process.env.TELEGRAM_ADMIN_ID?.trim() || process.env.TELEGRAM_CHANNEL_ID?.trim())
+    ),
+    telegramChannelLabel: process.env.TELEGRAM_CHANNEL_ID?.trim() || channelHandle,
+    pgStateConfigured: isPgStateActive(),
+    dashboardPasswordConfigured: Boolean(getEnvDashboardPassword()) || !getAuthMode().needsSetup,
+  };
+}
+
+function assertVerifiedLiveDraft(draft: DraftItem): void {
+  if (!draft.isVerifiedLive) {
+    throw new Error('Blocked: Only live scouted RSS, YouTube, TMDB, Telegram, or real IST festival items can be queued or published.');
+  }
+  if (!draft.sourceUrl || !draft.sourceUrl.startsWith('https://')) {
+    throw new Error('Blocked: Missing verified live source URL.');
+  }
+}
+
+function buildAdminPmCaption(draft: DraftItem): string {
+  const pollLines =
+    draft.pollQuestion && draft.pollOptions.length >= 2
+      ? `\n\nPoll Preview: ${draft.pollQuestion}\n${draft.pollOptions
+          .map((o, i) => `${i + 1}. ${o}`)
+          .join('\n')}`
+      : '';
+
+  const sourceBlock = `\n\nVerified Source (${draft.sourceLabel}):\n${draft.sourceUrl}`;
+  const header = `[${draft.kicker}] ${draft.headline}\n\n`;
+  const reserved = header.length + pollLines.length + sourceBlock.length;
+  const maxCaptionBody = Math.max(120, 1020 - reserved);
+  const body =
+    draft.caption.length > maxCaptionBody
+      ? `${draft.caption.slice(0, maxCaptionBody - 1)}…`
+      : draft.caption;
+
+  return `${header}${body}${pollLines}${sourceBlock}`.slice(0, 1024);
+}
+
+function buildChannelPhotoCaption(draft: DraftItem): string {
+  const raw = `${draft.kicker}\n${draft.headline}\n\n${draft.caption}`;
+  return raw.length > 1024 ? `${raw.slice(0, 1023)}…` : raw;
+}
+
+async function telegramSendPhotoMultipart(params: {
+  token: string;
+  chatId: string;
+  posterBuffer: Buffer;
+  filename: string;
+  caption: string;
+  replyMarkup?: Record<string, unknown>;
+}): Promise<{ messageId?: number }> {
+  const form = new FormData();
+  form.append('chat_id', params.chatId);
+  form.append('caption', params.caption.slice(0, 1024));
+  if (params.replyMarkup) {
+    form.append('reply_markup', JSON.stringify(params.replyMarkup));
+  }
+  const pngBlob = new Blob([new Uint8Array(params.posterBuffer)], { type: 'image/png' });
+  form.append('photo', pngBlob, params.filename);
+
+  const res = await fetch(`https://api.telegram.org/bot${params.token}/sendPhoto`, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Telegram sendPhoto failed: ${errText}`);
+  }
+  const data = (await res.json()) as { result?: { message_id?: number } };
+  return { messageId: data.result?.message_id };
+}
+
+async function sendDraftToAdminPmForApproval(draft: DraftItem, posterBuffer: Buffer): Promise<boolean> {
+  assertVerifiedLiveDraft(draft);
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const adminId = process.env.TELEGRAM_ADMIN_ID?.trim();
+  if (!token || !adminId) return false;
+
+  const replyMarkup = {
+    inline_keyboard: [
+      [
+        {
+          text: '✅ Approve & Post to Channel',
+          callback_data: `approve:${draft.id}`,
+        },
+      ],
+      [
+        { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
+        { text: '❌ Skip', callback_data: `skip:${draft.id}` },
+      ],
+    ],
+  };
+
+  await telegramSendPhotoMultipart({
+    token,
+    chatId: adminId,
+    posterBuffer,
+    filename: `flimfybox-${draft.id}.png`,
+    caption: buildAdminPmCaption(draft),
+    replyMarkup,
+  });
+  return true;
+}
+
+async function telegramSendPollSafe(params: {
+  token: string;
+  chatId: string;
+  question: string;
+  options: string[];
+  replyToMessageId?: number;
+  isAnonymous?: boolean;
+}): Promise<{ delivered: boolean; messageId?: number; error?: string }> {
+  const cleanOptions = params.options
+    .map((o) => String(o || '').trim().slice(0, 100))
+    .filter((o) => o.length >= 1)
+    .slice(0, 10);
+  const cleanQuestion = String(params.question || '').trim().slice(0, 300);
+  if (!cleanQuestion || cleanOptions.length < 2) {
+    return { delivered: false, error: 'Poll skipped (needs question + at least 2 options).' };
+  }
+
+  const sendAttempt = async (withReply: boolean) => {
+    const payload: Record<string, unknown> = {
+      chat_id: params.chatId,
+      question: cleanQuestion,
+      // Telegram Bot API 7.3+ spec-compliant InputPollOption objects
+      options: cleanOptions.map((text) => ({ text })),
+      is_anonymous: params.isAnonymous !== false,
+    };
+    if (withReply && params.replyToMessageId) {
+      payload.reply_parameters = { message_id: params.replyToMessageId, allow_sending_without_reply: true };
+    }
+    const res = await fetch(`https://api.telegram.org/bot${params.token}/sendPoll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(12000),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      return { ok: false, error: text };
+    }
+    try {
+      const data = JSON.parse(text) as { result?: { message_id?: number } };
+      return { ok: true, messageId: data.result?.message_id };
+    } catch {
+      return { ok: true };
+    }
+  };
+
+  const first = await sendAttempt(Boolean(params.replyToMessageId));
+  if (first.ok) {
+    return { delivered: true, messageId: first.messageId };
+  }
+  // If reply_parameters failed (e.g. channel restriction), retry standalone poll cleanly
+  if (params.replyToMessageId) {
+    const second = await sendAttempt(false);
+    if (second.ok) {
+      return { delivered: true, messageId: second.messageId };
+    }
+    return { delivered: false, error: second.error || first.error };
+  }
+  return { delivered: false, error: first.error };
+}
+
+async function publishDraftWithPhotoToChannel(
+  draft: DraftItem,
+  posterBuffer: Buffer
+): Promise<{ delivered: boolean; photoMessageId?: number; pollDelivered?: boolean; pollError?: string }> {
+  assertVerifiedLiveDraft(draft);
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim();
+  if (!token || !channelId) {
+    return { delivered: false };
+  }
+
+  const replyMarkup =
+    draft.downloadUrl && draft.downloadLabel
+      ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
+      : undefined;
+
+  // Strictly ALWAYS send WITH the generated poster image via sendPhoto (never text-only)
+  const { messageId } = await telegramSendPhotoMultipart({
+    token,
+    chatId: channelId,
+    posterBuffer,
+    filename: `flimfybox-${draft.id}.png`,
+    caption: draft.brainAction === 'SPOTLIGHT_DB_MOVIE' ? draft.caption.slice(0, 1024) : buildChannelPhotoCaption(draft),
+    replyMarkup,
+  });
+
+  // Send poll right after as a reply/follow-up (non-fatal if poll fails so photo never double-posts!)
+  let pollDelivered = false;
+  let pollError: string | undefined;
+  if (draft.pollQuestion && draft.pollOptions.length >= 2) {
+    const pollRes = await telegramSendPollSafe({
+      token,
+      chatId: channelId,
+      question: draft.pollQuestion,
+      options: draft.pollOptions,
+      replyToMessageId: messageId,
+      isAnonymous: true,
+    });
+    pollDelivered = pollRes.delivered;
+    pollError = pollRes.error;
+  }
+
+  return { delivered: true, photoMessageId: messageId, pollDelivered, pollError };
+}
+
+async function sendBossBriefToAdminPm(briefContent: string): Promise<boolean> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const adminId = process.env.TELEGRAM_ADMIN_ID?.trim();
+  if (!token || !adminId) return false;
+
+  const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: adminId,
+      text: `FlimfyBox Daily Boss Brief\n\n${briefContent}`.slice(0, 4096),
+    }),
+    signal: AbortSignal.timeout(12000),
+  });
+  return res.ok;
+}
+
+async function startServer() {
+  // Hydrate restart-safe state from PostgreSQL ai_media_team_state (with local JSON fallback)
+  const storeBoot = await initStateStore();
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '12mb' }));
+
+  // 0A. Lightweight Unauthenticated Health Check for Render & UptimeRobot (5-minute pings)
+  app.get('/api/health', (_req, res) => {
+    const state = loadWorkspace();
+    const botStatus = getAutonomousBotStatus();
+    res.status(200).json({
+      ok: true,
+      service: 'flimfybox-ai-media-team',
+      uptimeSec: Math.round(process.uptime()),
+      mode: state.mode,
+      pgStateActive: isPgStateActive(),
+      botPolling: botStatus.botPolling,
+      schedulerActive: botStatus.schedulerActive,
+      conflictBackoff: botStatus.conflictBackoff,
+      memory7dCount: state.memory7d.length,
+      missingRequestsCount: (state.missingRequests || []).length,
+      brainLogsCount: (state.brainLogs || []).length,
+      lastBrainCycleAt: state.lastBrainCycleAt || null,
+      dateIst: getTodayIstDate(),
+    });
+  });
+
+  // 0B. Dashboard Password Lock Cookie Session Endpoints
+  app.get('/api/auth/session', (req, res) => {
+    const authMode = getAuthMode();
+    res.json({
+      authenticated: isRequestAuthenticated(req),
+      needsSetup: authMode.needsSetup,
+      source: authMode.source,
+    });
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    const password = String((req.body as { password?: string })?.password || '');
+    const claimed = claimFirstRunDashboardPassword(password);
+    if (!claimed.ok) {
+      res.status(400).json({ error: claimed.error || 'Could not set dashboard password.' });
+      return;
+    }
+    setSessionCookie(req, res);
+    res.json({ ok: true, authenticated: true });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const limit = checkLoginRateLimit(req);
+    if (!limit.allowed) {
+      res.status(429).json({
+        error: `Too many failed attempts. Try again in ${limit.retryAfterSec || 60}s.`,
+      });
+      return;
+    }
+    const authMode = getAuthMode();
+    if (authMode.needsSetup) {
+      res.status(400).json({ error: 'Set up your dashboard password first.', needsSetup: true });
+      return;
+    }
+    const password = String((req.body as { password?: string })?.password || '');
+    if (!verifyDashboardPassword(password)) {
+      recordLoginFailure(req);
+      res.status(401).json({ error: 'Incorrect dashboard password.' });
+      return;
+    }
+    clearLoginFailures(req);
+    setSessionCookie(req, res);
+    res.json({ ok: true, authenticated: true });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true, authenticated: false });
+  });
+
+  // Protect ALL remaining /api/* endpoints behind DASHBOARD_PASSWORD session cookie + CSRF check
+  app.use('/api', requireDashboardAuth);
+
+  // 1. Workspace State & Integration Readiness
+  app.get('/api/state', (_req, res) => {
+    const state = loadWorkspace();
+    res.json({
+      state: sanitizeStateForClient(state),
+      integrations: getIntegrationStatus(state.channelHandle),
+      storeBoot,
+    });
+  });
+
+  // 2. Update Workspace Settings
+  app.post('/api/settings', (req, res) => {
+    const state = loadWorkspace();
+    const body = req.body as Record<string, unknown>;
+
+    if (body.mode === 'approval') {
+      state.mode = 'approval';
+    } else if (body.mode === 'autopilot') {
+      // Require explicit user opt-in flag before enabling Full Autopilot
+      if (body.confirmAutopilot !== true) {
+        res.status(400).json({
+          error: 'Explicit confirmation is required to switch from 1-Tap Admin PM Approval to Full Autopilot.',
+        });
+        return;
+      }
+      state.mode = 'autopilot';
+    }
+
+    if (typeof body.brandName === 'string' && body.brandName.trim()) {
+      state.brandName = body.brandName.trim().slice(0, 40);
+    }
+    if (typeof body.channelHandle === 'string' && body.channelHandle.trim()) {
+      const cleaned = body.channelHandle.trim().replace(/^@/, '');
+      if (TELEGRAM_HANDLE_RE.test(cleaned)) {
+        state.channelHandle = `@${cleaned}`;
+      }
+    }
+    if (typeof body.scoutIntervalHours === 'number') {
+      state.scoutIntervalHours = Math.min(12, Math.max(1, Math.round(body.scoutIntervalHours)));
+    }
+    if (Array.isArray(body.competitorHandles)) {
+      const normalized = body.competitorHandles
+        .map((h) => extractPublicTelegramHandle(String(h)).handle)
+        .filter((h): h is string => Boolean(h));
+      state.competitorHandles = [...new Set(normalized)].slice(0, 12);
+    }
+    if (Array.isArray(body.schedule)) {
+      state.schedule = body.schedule.slice(0, 8).map((slot: Record<string, unknown>) => ({
+        id: String(slot.id || crypto.randomUUID()),
+        timeIst: String(slot.timeIst || '12:00').slice(0, 10),
+        label: String(slot.label || 'Scheduled Post').slice(0, 60),
+        contentType: String(slot.contentType || 'Cinema Update').slice(0, 60),
+        enabled: Boolean(slot.enabled),
+      }));
+    }
+    if (body.dostConfig && typeof body.dostConfig === 'object') {
+      const dc = body.dostConfig as Record<string, unknown>;
+      state.dostConfig = {
+        enabled: typeof dc.enabled === 'boolean' ? dc.enabled : state.dostConfig.enabled,
+        spamFilterEnabled:
+          typeof dc.spamFilterEnabled === 'boolean'
+            ? dc.spamFilterEnabled
+            : state.dostConfig.spamFilterEnabled,
+        replyProbability:
+          typeof dc.replyProbability === 'number'
+            ? Math.min(1, Math.max(0.1, dc.replyProbability))
+            : state.dostConfig.replyProbability,
+        banterStyle:
+          dc.banterStyle === 'chill' || dc.banterStyle === 'mass' || dc.banterStyle === 'sarcastic'
+            ? dc.banterStyle
+            : state.dostConfig.banterStyle,
+        spoilerGuard:
+          typeof dc.spoilerGuard === 'boolean' ? dc.spoilerGuard : state.dostConfig.spoilerGuard,
+      };
+    }
+    if (body.groupBridge && typeof body.groupBridge === 'object') {
+      const gb = body.groupBridge as Record<string, unknown>;
+      const current = normalizeGroupBridge(state.groupBridge, state.channelHandle);
+      state.groupBridge = normalizeGroupBridge(
+        {
+          ...current,
+          enabled: typeof gb.enabled === 'boolean' ? gb.enabled : current.enabled,
+          maxPerDay:
+            typeof gb.maxPerDay === 'number'
+              ? Math.min(2, Math.max(1, Math.round(gb.maxPerDay)))
+              : current.maxPerDay,
+          publicChannelHandle:
+            typeof gb.publicChannelHandle === 'string' && gb.publicChannelHandle.trim()
+              ? gb.publicChannelHandle
+              : current.publicChannelHandle,
+        },
+        state.channelHandle
+      );
+    }
+
+    saveWorkspace(state);
+    res.json({
+      state: sanitizeStateForClient(state),
+      integrations: getIntegrationStatus(state.channelHandle),
+    });
+  });
+
+  // 2D. Group -> Channel Auto Bridge Manual Test Teaser
+  app.post('/api/bridge/test', async (req, res) => {
+    try {
+      const state = loadWorkspace();
+      const customHeadline = String((req.body as { headline?: string })?.headline || '').trim();
+      const latestPublished = state.queue.find((d) => d.status === 'published');
+      const latestPending = state.queue.find((d) => d.status === 'pending');
+      const sampleHeadline =
+        customHeadline ||
+        latestPublished?.headline ||
+        latestPending?.headline ||
+        'Aaj ka bada Bollywood & Hollywood Cinema Poll';
+
+      const result = await maybeSendGroupBridgeTeaser({
+        state,
+        headline: sampleHeadline,
+        kicker: latestPublished?.kicker || 'HYPE DROP',
+        hasPoll: true,
+        isHype: true,
+        channelMessageId: latestPublished?.telegramPhotoMessageId,
+        forceTest: true,
+      });
+
+      saveWorkspace(state);
+      res.json({ result, state: sanitizeStateForClient(state) });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to send test group bridge teaser.',
+      });
+    }
+  });
+
+  // 2E. Clear 7-Day No-Repeat Memory
+  app.post('/api/memory/clear', (_req, res) => {
+    const state = loadWorkspace();
+    state.memory7d = [];
+    saveWorkspace(state);
+    res.json({ state: sanitizeStateForClient(state) });
+  });
+
+  // 2E-2. Lightweight live Groq API key verification (no Telegram side-effects, never exposes key)
+  app.get('/api/groq/test', async (_req, res) => {
+    const rawKey = process.env.GROQ_API_KEY || '';
+    const groqKey = rawKey.trim().replace(/^['"]|['"]$/g, '');
+    if (!groqKey) {
+      res.json({ ok: false, configured: false, error: 'GROQ_API_KEY is not set in environment.' });
+      return;
+    }
+
+    const startedAt = Date.now();
+    try {
+      const modelsRes = await fetch('https://api.groq.com/openai/v1/models', {
+        headers: { Authorization: `Bearer ${groqKey}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      const modelsData = modelsRes.ok
+        ? ((await modelsRes.json()) as { data?: Array<{ id?: string; active?: boolean }> })
+        : null;
+      const availableModels = (modelsData?.data || [])
+        .filter((m) => m.id && m.active !== false)
+        .map((m) => String(m.id));
+
+      const preferredOrder = [
+        process.env.GROQ_MODEL?.trim() || '',
+        'openai/gpt-oss-120b',
+        'qwen/qwen3.8-27b',
+        'openai/gpt-oss-20b',
+        'llama-3.3-70b-versatile',
+      ].filter(Boolean);
+
+      const candidateModel =
+        preferredOrder.find((m) => availableModels.includes(m)) ||
+        availableModels.find((m) => !/whisper|guard|tts|playai|orpheus|embed/i.test(m)) ||
+        'openai/gpt-oss-120b';
+
+      const payload: Record<string, unknown> = {
+        model: candidateModel,
+        messages: [{ role: 'user', content: 'Say "Groq online!" in 3 words max.' }],
+        max_tokens: 160,
+        temperature: 0.2,
+      };
+      if (candidateModel.startsWith('openai/gpt-oss')) {
+        payload.reasoning_effort = 'low';
+      }
+
+      const gr = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${groqKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(12000),
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (!gr.ok) {
+        const errText = (await gr.text()).slice(0, 300);
+        res.json({
+          ok: false,
+          configured: true,
+          startsWithGsk: groqKey.startsWith('gsk_'),
+          keyLength: groqKey.length,
+          status: gr.status,
+          latencyMs,
+          model: candidateModel,
+          availableModels,
+          error: errText,
+        });
+        return;
+      }
+      const data = (await gr.json()) as {
+        model?: string;
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const reply = (data.choices?.[0]?.message?.content || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim();
+      res.json({
+        ok: true,
+        configured: true,
+        startsWithGsk: groqKey.startsWith('gsk_'),
+        keyLength: groqKey.length,
+        status: gr.status,
+        latencyMs,
+        model: data.model || candidateModel,
+        reply,
+        availableModels,
+      });
+    } catch (err) {
+      res.json({
+        ok: false,
+        configured: true,
+        startsWithGsk: groqKey.startsWith('gsk_'),
+        keyLength: groqKey.length,
+        latencyMs: Date.now() - startedAt,
+        error: err instanceof Error ? err.message : 'Network error calling Groq API',
+      });
+    }
+  });
+
+  // 2F. End-to-End Live Test Suite -> Strictly Sends Everything to Admin PM Only (Never Spams Channel)
+  app.post('/api/telegram/live-test-pm', async (_req, res) => {
+    const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    const adminId = process.env.TELEGRAM_ADMIN_ID?.trim();
+    if (!token || !adminId) {
+      res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_ID are required.' });
+      return;
+    }
+
+    const report: Record<string, unknown> = {};
+    try {
+      const state = loadWorkspace();
+      // 1. Check webhook status
+      const whRes = await fetch(`https://api.telegram.org/bot${token}/getWebhookInfo`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      const whData = (await whRes.json()) as { ok?: boolean; result?: { url?: string; pending_update_count?: number } };
+      report.webhook = {
+        active: Boolean(whData.result?.url),
+        pendingUpdates: whData.result?.pending_update_count ?? 0,
+      };
+
+      // 2. Live Groq status check
+      const groqKey = process.env.GROQ_API_KEY?.trim();
+      if (groqKey) {
+        try {
+          const gr = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${groqKey}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b',
+              reasoning_effort: 'low',
+              max_tokens: 120,
+              messages: [{ role: 'user', content: 'Reply with JSON {"ok":true}' }],
+              response_format: { type: 'json_object' },
+            }),
+            signal: AbortSignal.timeout(10000),
+          });
+          report.groq = { ok: gr.ok, status: gr.status, detail: gr.ok ? 'OK' : (await gr.text()).slice(0, 180) };
+        } catch (err) {
+          report.groq = { ok: false, detail: err instanceof Error ? err.message : 'Groq error' };
+        }
+      } else {
+        report.groq = { ok: false, detail: 'Not configured' };
+      }
+
+      // 3. Generate a real live short draft from top live signal
+      const signal = state.lastSignals.find((s) => s.isVerifiedLive && s.url.startsWith('https://'));
+      const draftGenerated = await generateCreativeDraft({
+        topicTitle: signal?.title || 'Avengers Doomsday Special Look Out Now',
+        sourceLabel: signal?.source || 'FlimfyBox Live Test',
+        contextSummary: signal?.summary || 'Live diagnostic test for short Hinglish caption and raw desi poll.',
+        hypeStage: signal?.hypeStage || 'post_release',
+        brandName: state.brandName,
+        channelHandle: state.channelHandle,
+      });
+      report.draft = {
+        engineUsed: draftGenerated.engineUsed,
+        kicker: draftGenerated.kicker,
+        headline: draftGenerated.headline,
+        caption: draftGenerated.caption,
+        pollQuestion: draftGenerated.pollQuestion,
+        pollOptions: draftGenerated.pollOptions,
+      };
+
+      // 4. Build valid 400x500 PNG poster test buffer
+      const zlib = await import('node:zlib');
+      const w = 400;
+      const h = 500;
+      const raw = Buffer.alloc((w * 3 + 1) * h);
+      for (let y = 0; y < h; y++) {
+        const row = y * (w * 3 + 1);
+        raw[row] = 0;
+        for (let x = 0; x < w; x++) {
+          raw[row + 1 + x * 3] = y < 120 ? 225 : 18;
+          raw[row + 2 + x * 3] = y < 120 ? 29 : 18;
+          raw[row + 3 + x * 3] = y < 120 ? 72 : 22;
+        }
+      }
+      const crc32 = (buf: Buffer) => {
+        let c = 0xffffffff;
+        for (let i = 0; i < buf.length; i++) {
+          c ^= buf[i];
+          for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+        }
+        return (c ^ 0xffffffff) >>> 0;
+      };
+      const makeChunk = (type: string, data: Buffer) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const t = Buffer.from(type);
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+        return Buffer.concat([len, t, data, crc]);
+      };
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const testPng = Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        makeChunk('IHDR', ihdr),
+        makeChunk('IDAT', zlib.deflateSync(raw)),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]);
+
+      // 5. Send real Photo + short Hinglish caption + inline buttons to Admin PM
+      const pmCaption = `[LIVE PM TEST · ${draftGenerated.kicker}]\n${draftGenerated.headline}\n\n${draftGenerated.caption}`;
+      const photoRes = await telegramSendPhotoMultipart({
+        token,
+        chatId: adminId,
+        posterBuffer: testPng,
+        filename: 'flimfybox-live-test.png',
+        caption: pmCaption,
+        replyMarkup: {
+          inline_keyboard: [
+            [{ text: '📢 Join @FlimfyBoxx', url: 'https://t.me/FlimfyBoxx' }],
+          ],
+        },
+      });
+      report.pmPhoto = { ok: true, messageId: photoRes.messageId };
+
+      // 6. Send real Follow-up Poll replying to the photo in Admin PM using InputPollOption[]
+      const pollRes = await telegramSendPollSafe({
+        token,
+        chatId: adminId,
+        question: draftGenerated.pollQuestion || 'Theatre jaoge ya OTT?',
+        options:
+          draftGenerated.pollOptions.length >= 2
+            ? draftGenerated.pollOptions
+            : ['First day theatre', 'OTT pe dekhunga', 'Skip'],
+        replyToMessageId: photoRes.messageId,
+        isAnonymous: false,
+      });
+      report.pmPoll = pollRes;
+
+      res.json({ ok: true, report });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Live PM test failed.',
+        report,
+      });
+    }
+  });
+
+  // 2G. Test Natural Hinglish Admin PM Command Live (e.g. DB check + movie post preview sent directly to Admin PM)
+  app.post('/api/telegram/test-boss-pm', async (req, res) => {
+    const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    const adminId = process.env.TELEGRAM_ADMIN_ID?.trim();
+    if (!token || !adminId) {
+      res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_ID are required.' });
+      return;
+    }
+    const text = String((req.body as { text?: string })?.text || '').trim();
+    if (!text) {
+      res.status(400).json({ error: 'Provide text instruction to test.' });
+      return;
+    }
+    try {
+      if (text.startsWith('/')) {
+        const cmdRes = await handleAdminPmCommand({ token, adminId, text });
+        if (cmdRes.handled) {
+          res.json({ ok: true, result: cmdRes });
+          return;
+        }
+      }
+      const result = await handleBossPmTextMessage({
+        token,
+        adminId,
+        chatId: adminId,
+        text,
+      });
+      res.json({ ok: true, result });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Boss PM test failed.',
+      });
+    }
+  });
+
+  // 2B. Verify Any Public Telegram Channel Link / Username Live via t.me/s/
+  app.post('/api/channels/verify', async (req, res) => {
+    const input = String((req.body as { input?: string })?.input || '');
+    const result = await verifyPublicTelegramChannel(input);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  // 2C. Full Real Channel, Group, Bot Account & Feeds Test Report (On-Demand)
+  app.post('/api/monitor/test-run', async (req, res) => {
+    try {
+      const state = loadWorkspace();
+      const sendToAdminPm = Boolean((req.body as { sendToAdminPm?: boolean })?.sendToAdminPm);
+      const report = await runFullRealMonitorReport(state, { sendToAdminPm });
+      state.lastMonitorReport = report;
+      saveWorkspace(state);
+      res.json({ report, state: sanitizeStateForClient(state) });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to run full monitor test report.',
+      });
+    }
+  });
+
+  // 3. Agent 1: Live Multi-Source Scout (Google News RSS, YouTube RSS, TMDB, Public t.me/s/, Real Today IST Festival Check)
+  app.post('/api/scout/run', async (_req, res) => {
+    try {
+      const state = loadWorkspace();
+      state.memory7d = pruneMemory7d(state.memory7d);
+      const rawSignals = await runLiveScout(state.competitorHandles);
+      const tagged = rawSignals.map((sig) => ({
+        ...sig,
+        recentlyCovered: isTopicInMemory7d(state.memory7d, {
+          topic: sig.title,
+          sourceUrl: sig.url,
+        }),
+      }));
+      // Prioritize fresh uncovered signals first while keeping covered ones visible for audit
+      const signals = [
+        ...tagged.filter((s) => !s.recentlyCovered),
+        ...tagged.filter((s) => s.recentlyCovered),
+      ];
+      state.lastSignals = signals;
+      state.lastScoutedAt = new Date().toISOString();
+      saveWorkspace(state);
+      res.json({ signals, lastScoutedAt: state.lastScoutedAt, memory7dCount: state.memory7d.length });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to run live Scout scan.',
+      });
+    }
+  });
+
+  // 3B. Autonomous Executive Brain Cycle (Observe -> Think -> Decide -> Act -> Remember)
+  app.post('/api/brain/run', async (req, res) => {
+    try {
+      const forceFreshScout = (req.body as { forceFreshScout?: boolean })?.forceFreshScout !== false;
+      const result = await runExecutiveBrainCycle({
+        trigger: 'manual_dashboard',
+        forceFreshScout,
+      });
+      if (result.busy) {
+        res.status(409).json({ error: 'An Executive Brain cycle is already running.' });
+        return;
+      }
+      res.json({
+        ok: result.ok,
+        log: result.log,
+        draft: result.draft,
+        state: sanitizeStateForClient(result.state),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Executive Brain cycle failed.',
+      });
+    }
+  });
+
+  // 4. Agent 2: Creative Director Draft Generator (STRICTLY from verified live scouted signals only)
+  app.post('/api/creative/generate', async (req, res) => {
+    try {
+      const state = loadWorkspace();
+      const body = req.body as {
+        signalId?: string;
+        bossDirection?: string;
+        addToQueue?: boolean;
+      };
+
+      const signalId = String(body.signalId || '').trim();
+      const liveSignal = state.lastSignals.find((s) => s.id === signalId && s.isVerifiedLive);
+      if (!liveSignal) {
+        res.status(400).json({
+          error:
+            'Only verified live signals from RSS, YouTube, TMDB, Public Telegram, or today’s IST festival check can be drafted. Run Live Scout first.',
+        });
+        return;
+      }
+      if (!liveSignal.url || !liveSignal.url.startsWith('https://')) {
+        res.status(400).json({
+          error: 'Selected signal is missing a verified HTTPS source link.',
+        });
+        return;
+      }
+
+      const generated = await generateCreativeDraft({
+        topicTitle: liveSignal.title,
+        sourceLabel: liveSignal.source,
+        contextSummary: liveSignal.summary,
+        hypeStage: liveSignal.hypeStage,
+        bossDirection: body.bossDirection ? String(body.bossDirection).slice(0, 300) : undefined,
+        brandName: state.brandName,
+        channelHandle: state.channelHandle,
+      });
+
+      // NEVER publish directly here — always create as pending until rendered poster PNG is attached & approved
+      const draft: DraftItem = {
+        id: `draft_${crypto.randomBytes(5).toString('hex')}`,
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        sourceTitle: liveSignal.title,
+        sourceLabel: liveSignal.source,
+        sourceUrl: liveSignal.url,
+        sourceCategory: liveSignal.category,
+        isVerifiedLive: true,
+        hypeStage: liveSignal.hypeStage,
+        kicker: generated.kicker,
+        headline: generated.headline,
+        subline: generated.subline,
+        caption: generated.caption,
+        pollQuestion: generated.pollQuestion,
+        pollOptions: generated.pollOptions,
+        posterTheme: generated.posterTheme,
+        backdropPreset: generated.backdropPreset,
+        engineUsed: generated.engineUsed,
+        posterSaved: false,
+        adminPmSent: false,
+        telegramDelivered: false,
+      };
+
+      if (body.addToQueue !== false) {
+        state.queue = [draft, ...state.queue].slice(0, 40);
+        saveWorkspace(state);
+      }
+
+      res.json({ draft, state: sanitizeStateForClient(state) });
+    } catch (error) {
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'AI draft generation failed. Check GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+  });
+
+  // 5. Attach Rendered Poster PNG & Dispatch to Admin PM (or Channel ONLY if Autopilot explicitly enabled)
+  app.post('/api/queue/:id/poster', async (req, res) => {
+    try {
+      const state = loadWorkspace();
+      const idx = state.queue.findIndex((d) => d.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Draft item not found.' });
+        return;
+      }
+      const item = state.queue[idx];
+      assertVerifiedLiveDraft(item);
+
+      const { posterPngBase64, dispatchMode } = req.body as {
+        posterPngBase64?: string;
+        dispatchMode?: 'auto' | 'admin_pm' | 'save_only';
+      };
+
+      if (typeof posterPngBase64 !== 'string' || !posterPngBase64.trim()) {
+        res.status(400).json({ error: 'Rendered poster PNG image is required (text-only posts are disabled).' });
+        return;
+      }
+
+      const posterBuffer = saveDraftPosterPng(item.id, posterPngBase64);
+      item.posterSaved = true;
+
+      let adminPmSent = false;
+      let publishedByAutopilot = false;
+      let bridgeResult: Awaited<ReturnType<typeof maybeSendGroupBridgeTeaser>> | undefined;
+
+      if (dispatchMode !== 'save_only') {
+        if (dispatchMode === 'admin_pm' || state.mode !== 'autopilot') {
+          // Strict default: send poster + caption + source + poll preview + inline buttons to TELEGRAM_ADMIN_ID PM
+          adminPmSent = await sendDraftToAdminPmForApproval(item, posterBuffer);
+          if (adminPmSent) {
+            item.adminPmSent = true;
+          }
+        } else if (state.mode === 'autopilot' && item.status === 'pending') {
+          // Only when Full Autopilot is explicitly enabled
+          const pub = await publishDraftWithPhotoToChannel(item, posterBuffer);
+          item.status = 'published';
+          item.publishedAt = new Date().toISOString();
+          item.telegramDelivered = pub.delivered;
+          item.telegramPhotoMessageId = pub.photoMessageId;
+          publishedByAutopilot = true;
+
+          state.memory7d = recordMemory7d(state.memory7d, {
+            kind: item.sourceCategory === 'trailer' ? 'trailer' : 'news',
+            topic: item.sourceTitle || item.headline,
+            sourceUrl: item.sourceUrl,
+          });
+
+          if (pub.delivered) {
+            try {
+              bridgeResult = await maybeSendGroupBridgeTeaser({
+                state,
+                headline: item.headline,
+                kicker: item.kicker,
+                hasPoll: Boolean(item.pollQuestion && item.pollOptions.length >= 2),
+                isHype:
+                  item.hypeStage !== 'standard' ||
+                  item.posterTheme === 'hype' ||
+                  item.posterTheme === 'festival',
+                channelMessageId: pub.photoMessageId,
+              });
+            } catch {
+              // Non-fatal: bridge teaser errors never fail channel publish
+            }
+          }
+        }
+      }
+
+      state.queue[idx] = item;
+      saveWorkspace(state);
+      res.json({
+        item,
+        state: sanitizeStateForClient(state),
+        adminPmSent,
+        publishedByAutopilot,
+        bridgeResult,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to attach poster PNG or dispatch to Telegram.',
+      });
+    }
+  });
+
+  // 6. Agent 4: Boss Queue Actions (Approve & Post WITH Poster Photo / Send Admin PM / Regenerate / Skip / Edit / Restore)
+  app.post('/api/queue/:id/action', async (req, res) => {
+    try {
+      const state = loadWorkspace();
+      const idx = state.queue.findIndex((d) => d.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Draft item not found.' });
+        return;
+      }
+
+      const item = state.queue[idx];
+      const { action, updates, bossDirection, posterPngBase64 } = req.body as {
+        action?: 'approve' | 'send_admin_pm' | 'skip' | 'regenerate' | 'update' | 'restore';
+        updates?: Partial<DraftItem>;
+        bossDirection?: string;
+        posterPngBase64?: string;
+      };
+
+      let bridgeResult: Awaited<ReturnType<typeof maybeSendGroupBridgeTeaser>> | undefined;
+
+      if (action === 'approve') {
+        assertVerifiedLiveDraft(item);
+
+        let posterBuffer: Buffer | null = null;
+        if (typeof posterPngBase64 === 'string' && posterPngBase64.trim()) {
+          posterBuffer = saveDraftPosterPng(item.id, posterPngBase64);
+          item.posterSaved = true;
+        } else {
+          posterBuffer = loadDraftPosterPng(item.id);
+        }
+
+        if (!posterBuffer) {
+          res.status(400).json({
+            error: 'Poster PNG image is required before publishing to Telegram channel (text-only publishing is blocked).',
+          });
+          return;
+        }
+
+        try {
+          const pub = await publishDraftWithPhotoToChannel(item, posterBuffer);
+          item.status = 'published';
+          item.publishedAt = new Date().toISOString();
+          item.telegramDelivered = pub.delivered;
+          item.telegramPhotoMessageId = pub.photoMessageId;
+
+          state.memory7d = recordMemory7d(state.memory7d, {
+            kind: item.sourceCategory === 'trailer' ? 'trailer' : 'news',
+            topic: item.sourceTitle || item.headline,
+            sourceUrl: item.sourceUrl,
+          });
+
+          if (pub.delivered) {
+            try {
+              bridgeResult = await maybeSendGroupBridgeTeaser({
+                state,
+                headline: item.headline,
+                kicker: item.kicker,
+                hasPoll: Boolean(item.pollQuestion && item.pollOptions.length >= 2),
+                isHype:
+                  item.hypeStage !== 'standard' ||
+                  item.posterTheme === 'hype' ||
+                  item.posterTheme === 'festival',
+                channelMessageId: pub.photoMessageId,
+              });
+            } catch {
+              // Non-fatal: bridge teaser errors never fail channel publish
+            }
+          }
+        } catch (err) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Telegram Bot API sendPhoto failed.',
+          });
+          return;
+        }
+      } else if (action === 'send_admin_pm') {
+        assertVerifiedLiveDraft(item);
+        const posterBuffer =
+          typeof posterPngBase64 === 'string' && posterPngBase64.trim()
+            ? saveDraftPosterPng(item.id, posterPngBase64)
+            : loadDraftPosterPng(item.id);
+
+        if (!posterBuffer) {
+          res.status(400).json({
+            error: 'Poster PNG image is required before sending to Admin PM.',
+          });
+          return;
+        }
+        item.posterSaved = true;
+        const sent = await sendDraftToAdminPmForApproval(item, posterBuffer);
+        if (!sent) {
+          res.status(400).json({
+            error: 'Configure TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_ID in Settings > Secrets to receive 1-Tap Admin PM previews.',
+          });
+          return;
+        }
+        item.adminPmSent = true;
+      } else if (action === 'skip') {
+        item.status = 'skipped';
+      } else if (action === 'restore') {
+        item.status = 'pending';
+      } else if (action === 'update' && updates) {
+        if (typeof updates.kicker === 'string') item.kicker = updates.kicker.slice(0, 32);
+        if (typeof updates.headline === 'string') item.headline = updates.headline.slice(0, 90);
+        if (typeof updates.subline === 'string') item.subline = updates.subline.slice(0, 100);
+        if (typeof updates.caption === 'string') item.caption = updates.caption.slice(0, 2000);
+        if (typeof updates.pollQuestion === 'string') item.pollQuestion = updates.pollQuestion.slice(0, 280);
+        if (Array.isArray(updates.pollOptions)) {
+          item.pollOptions = updates.pollOptions.map((o) => String(o).slice(0, 90)).slice(0, 4);
+        }
+        if (
+          updates.posterTheme === 'hype' ||
+          updates.posterTheme === 'festival' ||
+          updates.posterTheme === 'premiere' ||
+          updates.posterTheme === 'ott'
+        ) {
+          item.posterTheme = updates.posterTheme;
+        }
+        if (
+          updates.backdropPreset === 'diwali' ||
+          updates.backdropPreset === 'blockbuster' ||
+          updates.backdropPreset === 'premiere' ||
+          updates.backdropPreset === 'thriller'
+        ) {
+          item.backdropPreset = updates.backdropPreset;
+        }
+        if (typeof posterPngBase64 === 'string' && posterPngBase64.trim()) {
+          saveDraftPosterPng(item.id, posterPngBase64);
+          item.posterSaved = true;
+        }
+      } else if (action === 'regenerate') {
+        assertVerifiedLiveDraft(item);
+        const fresh = await generateCreativeDraft({
+          topicTitle: item.sourceTitle,
+          sourceLabel: item.sourceLabel,
+          contextSummary: `Verified live source: ${item.sourceUrl}. Previous headline was "${item.headline}". Create a noticeably fresher, punchier Hinglish take.`,
+          hypeStage: item.hypeStage,
+          bossDirection:
+            bossDirection ||
+            'Make it ultra-short (1-2 simple lines, under 20 words) with a fresh blunt 2-3 option poll and zero emojis on poll options.',
+          brandName: state.brandName,
+          channelHandle: state.channelHandle,
+        });
+        item.kicker = fresh.kicker;
+        item.headline = fresh.headline;
+        item.subline = fresh.subline;
+        item.caption = fresh.caption;
+        item.pollQuestion = fresh.pollQuestion;
+        item.pollOptions = fresh.pollOptions;
+        item.posterTheme = fresh.posterTheme;
+        item.backdropPreset = fresh.backdropPreset;
+        item.engineUsed = fresh.engineUsed;
+        item.status = 'pending';
+        item.posterSaved = false;
+        item.adminPmSent = false;
+      } else {
+        res.status(400).json({ error: 'Invalid queue action.' });
+        return;
+      }
+
+      state.queue[idx] = item;
+      saveWorkspace(state);
+      res.json({ item, state: sanitizeStateForClient(state), bridgeResult });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to process draft action.',
+      });
+    }
+  });
+
+  // 7. Daily Boss Brief Generator
+  app.post('/api/brief/generate', async (req, res) => {
+    try {
+      const state = loadWorkspace();
+      const sendToTelegram = Boolean((req.body as { sendToTelegram?: boolean })?.sendToTelegram);
+      const pendingCount = state.queue.filter((d) => d.status === 'pending').length;
+      const publishedCount = state.queue.filter((d) => d.status === 'published').length;
+
+      const generated = await generateDailyBossBrief({
+        signals: state.lastSignals,
+        pendingCount,
+        publishedCount,
+        mode: state.mode,
+        brandName: state.brandName,
+      });
+
+      state.dailyBrief = {
+        generatedAt: new Date().toISOString(),
+        content: generated.content,
+        engineUsed: generated.engineUsed,
+        signalCount: state.lastSignals.length,
+      };
+      saveWorkspace(state);
+
+      let telegramSent = false;
+      if (sendToTelegram) {
+        telegramSent = await sendBossBriefToAdminPm(generated.content);
+      }
+
+      res.json({ brief: state.dailyBrief, telegramSent });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to generate Daily Boss Brief.',
+      });
+    }
+  });
+
+  // 8. Agent 3: Community Movie-Dost Live Simulator
+  app.post('/api/dost/chat', async (req, res) => {
+    try {
+      const state = loadWorkspace();
+      const body = req.body as {
+        authorName?: string;
+        message?: string;
+        history?: Array<{ authorName: string; text: string; sender: string }>;
+        forceReply?: boolean;
+      };
+      const message = String(body.message || '').trim();
+      if (!message) {
+        res.status(400).json({ error: 'Message cannot be empty.' });
+        return;
+      }
+
+      const result = await generateMovieDostReply({
+        authorName: String(body.authorName || 'Aarav').slice(0, 32),
+        message: message.slice(0, 600),
+        history: Array.isArray(body.history) ? body.history.slice(-6) : [],
+        config: state.dostConfig,
+        signals: state.lastSignals,
+        recentMovieRecs7d: getRecentMovieRecs7d(state.memory7d),
+        brandName: state.brandName,
+        forceReply: Boolean(body.forceReply),
+      });
+
+      if (result.action === 'spam_deleted') {
+        state.spamBlockedCount += 1;
+        state.aiCallsSavedCount += 1;
+        saveWorkspace(state);
+      } else if (result.action === 'skipped_to_save_quota') {
+        state.aiCallsSavedCount += 1;
+        state.recentGroupChatter24h = recordGroupChatter24h(
+          state.recentGroupChatter24h,
+          message,
+          String(body.authorName || 'Aarav')
+        );
+        saveWorkspace(state);
+      } else if (result.action === 'replied') {
+        state.recentGroupChatter24h = recordGroupChatter24h(
+          state.recentGroupChatter24h,
+          message,
+          String(body.authorName || 'Aarav')
+        );
+        if (result.downloadButtons && result.downloadButtons.length > 0) {
+          for (const btn of result.downloadButtons) {
+            state.memory7d = recordMemory7d(state.memory7d, {
+              kind: 'movie_rec',
+              topic: btn.title,
+            });
+          }
+        }
+        if (result.missingTitle) {
+          state.missingRequests = recordMissingMovieRequest(
+            state.missingRequests,
+            result.missingTitle,
+            String(body.authorName || 'Aarav')
+          );
+        }
+        saveWorkspace(state);
+      }
+
+      res.json({
+        ...result,
+        spamBlockedCount: state.spamBlockedCount,
+        aiCallsSavedCount: state.aiCallsSavedCount,
+        memory7dCount: state.memory7d.length,
+        missingRequestsCount: (state.missingRequests || []).length,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Community Movie-Dost reply failed.',
+      });
+    }
+  });
+
+  // 9. Export / Inspect Complete 24/7 Python Bot Suite
+  app.get('/api/python-bot/files', (_req, res) => {
+    const baseDir = path.resolve(process.cwd(), 'python_bot');
+    const files: PythonBotFile[] = [];
+
+    for (const entry of PYTHON_BOT_MANIFEST) {
+      const resolved = path.resolve(baseDir, entry.name);
+      if (!resolved.startsWith(baseDir + path.sep)) continue;
+      if (!fs.existsSync(resolved)) continue;
+      const content = fs.readFileSync(resolved, 'utf-8');
+      files.push({
+        name: entry.name,
+        role: entry.role,
+        lines: content.split('\n').length,
+        content,
+      });
+    }
+
+    res.json({ files });
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `FlimfyBox AI Media Team server running on http://localhost:${PORT} (PG state: ${storeBoot.pgReady ? 'ON' : 'local JSON'})`
+    );
+    startUnifiedTelegramBotAndScheduler();
+  });
+}
+
+startServer();

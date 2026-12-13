@@ -1,0 +1,416 @@
+import crypto from 'node:crypto';
+import type { HypeStage, ScoutSignal, SignalCategory } from '../src/types.ts';
+
+const GOOGLE_NEWS_QUERIES: Array<{ category: SignalCategory; query: string }> = [
+  { category: 'bollywood', query: 'Bollywood movie trailer OR box office OR OTT release' },
+  { category: 'hollywood', query: 'Avengers OR Marvel OR Hollywood trailer OR movie release' },
+  { category: 'ott', query: 'Netflix India OR Prime Video India OR JioHotstar web series' },
+  { category: 'anime', query: 'Anime movie India release OR Demon Slayer OR One Piece' },
+];
+
+const YOUTUBE_CHANNELS: Array<{ name: string; id: string }> = [
+  { name: 'Marvel Entertainment', id: 'UCvC4D8onUfXzvjTOM-dBfEA' },
+  { name: 'Yash Raj Films', id: 'UCbTLwN10NoCU4WDzLf1JMOA' },
+  { name: 'Netflix India', id: 'UCZSNzBgFub_WWil6TOTYwAg' },
+  { name: 'Sony Pictures India', id: 'UCd1fG61K6mR1A33s2V15L2A' },
+];
+
+const INDIAN_FESTIVALS: Array<{ mmdd: string; name: string; angle: string }> = [
+  { mmdd: '01-01', name: 'New Year Cinema Special', angle: 'Most awaited Bollywood & Hollywood movies of the year + fan poll' },
+  { mmdd: '01-26', name: 'Republic Day', angle: 'Top patriotic Indian films to watch today + FlimfyBox tribute poster' },
+  { mmdd: '02-14', name: "Valentine's Day", angle: 'Singles vs Couples Bollywood watchlist — funny Hinglish debate' },
+  { mmdd: '03-04', name: 'Holi Special', angle: 'Iconic Bollywood Holi scenes & colourful festive FlimfyBox wishes' },
+  { mmdd: '03-20', name: 'Eid-ul-Fitr', angle: 'Eid Mubarak + biggest Eid box-office blockbusters poll' },
+  { mmdd: '08-15', name: 'Independence Day', angle: 'August 15 box office clash review + classic patriotic cinema' },
+  { mmdd: '10-20', name: 'Dussehra Special', angle: 'Greatest cinema villains of all time — Bollywood vs Hollywood poll' },
+  { mmdd: '11-08', name: 'Diwali Mega Special', angle: 'Happy Diwali FlimfyBox family — Diwali box-office dhamaka & family movie night picks' },
+  { mmdd: '12-25', name: 'Christmas & Year-End', angle: 'Cozy winter binge list + Best Film of the Year community poll' },
+];
+
+function makeId(prefix: string, seed: string): string {
+  return `${prefix}_${crypto.createHash('sha1').update(seed).digest('hex').slice(0, 10)}`;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#x27;/g, "'")
+    .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(Number(num)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function detectHype(text: string): { isHypeEvent: boolean; hypeStage: HypeStage } {
+  const lower = text.toLowerCase();
+  const hasHypeKeyword = /(trailer|teaser|special look|first look|avengers|doomsday|box office|release date|sequel|official|ott release|blockbuster)/.test(lower);
+  if (/(dropping today|coming today|tonight|countdown|upcoming|aane wala|set to release)/.test(lower)) {
+    return { isHypeEvent: true, hypeStage: 'pre_hype' };
+  }
+  if (/(official trailer|special look|teaser out|out now|just dropped|review)/.test(lower)) {
+    return { isHypeEvent: true, hypeStage: 'post_release' };
+  }
+  return { isHypeEvent: hasHypeKeyword, hypeStage: 'standard' };
+}
+
+function getFestivalSignals(): ScoutSignal[] {
+  const istNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+  const mm = String(istNow.getMonth() + 1).padStart(2, '0');
+  const dd = String(istNow.getDate()).padStart(2, '0');
+  const mmdd = `${mm}-${dd}`;
+  const yyyy = istNow.getFullYear();
+
+  // Strictly match ONLY today's real IST date against verified Indian festivals
+  const matched = INDIAN_FESTIVALS.filter((f) => f.mmdd === mmdd);
+  if (matched.length > 0) {
+    return matched.map((f) => ({
+      id: makeId('fest', `${yyyy}-${mmdd}_${f.name}`),
+      source: `Indian Festival Calendar (IST · ${yyyy}-${mmdd})`,
+      category: 'festival',
+      title: `${f.name} (${dd}/${mm}/${yyyy} IST)`,
+      summary: f.angle,
+      url: `https://www.timeanddate.com/holidays/india/${yyyy}`,
+      publishedAt: istNow.toISOString(),
+      isHypeEvent: true,
+      hypeStage: 'festival',
+      isVerifiedLive: true,
+    }));
+  }
+
+  // Real Friday / Weekend cinema calendar match on today's actual IST day
+  const day = istNow.getDay();
+  if (day === 5) {
+    return [
+      {
+        id: makeId('fest', `friday_${yyyy}-${mmdd}`),
+        source: `Indian Cinema Calendar (IST · ${yyyy}-${mmdd})`,
+        category: 'festival',
+        title: `Friday Release Day (${dd}/${mm}/${yyyy} IST)`,
+        summary: 'Aaj Friday hai — theatre outing ya ghar pe OTT binge? Poll + fresh weekend watchlist.',
+        url: `https://www.timeanddate.com/calendar/?year=${yyyy}&country=35`,
+        publishedAt: istNow.toISOString(),
+        isHypeEvent: true,
+        hypeStage: 'festival',
+        isVerifiedLive: true,
+      },
+    ];
+  }
+
+  if (day === 0 || day === 6) {
+    return [
+      {
+        id: makeId('fest', `weekend_${yyyy}-${mmdd}`),
+        source: `Indian Cinema Calendar (IST · ${yyyy}-${mmdd})`,
+        category: 'festival',
+        title: `Weekend Watchlist Club (${dd}/${mm}/${yyyy} IST)`,
+        summary: 'Weekend cinema adda — share your honest theatre or OTT pick with FlimfyBox.',
+        url: `https://www.timeanddate.com/calendar/?year=${yyyy}&country=35`,
+        publishedAt: istNow.toISOString(),
+        isHypeEvent: true,
+        hypeStage: 'festival',
+        isVerifiedLive: true,
+      },
+    ];
+  }
+
+  // No festival or weekend today — return empty rather than faking one
+  return [];
+}
+
+async function fetchGoogleNews(): Promise<ScoutSignal[]> {
+  const results: ScoutSignal[] = [];
+
+  await Promise.allSettled(
+    GOOGLE_NEWS_QUERIES.map(async ({ category, query }) => {
+      const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-IN&gl=IN&ceid=IN:en`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'FlimfyBoxScout/1.0' },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!res.ok) return;
+      const xml = await res.text();
+      const itemMatches = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+      for (const block of itemMatches.slice(0, 4)) {
+        const titleRaw = block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '';
+        const linkRaw = block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '';
+        const pubRaw = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || '';
+        const descRaw = block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || '';
+
+        const title = decodeHtmlEntities(titleRaw);
+        const cleanLink = linkRaw.trim();
+        if (!title || !cleanLink.startsWith('https://')) continue;
+        const { isHypeEvent, hypeStage } = detectHype(title);
+        results.push({
+          id: makeId('gnews', title),
+          source: 'Google News RSS',
+          category,
+          title,
+          summary: decodeHtmlEntities(descRaw).slice(0, 200) || `Trending ${category} entertainment story from India RSS.`,
+          url: cleanLink,
+          publishedAt: pubRaw ? new Date(pubRaw).toISOString() : new Date().toISOString(),
+          isHypeEvent,
+          hypeStage,
+          isVerifiedLive: true,
+        });
+      }
+    })
+  );
+
+  return results;
+}
+
+async function fetchYouTubeTrailers(): Promise<ScoutSignal[]> {
+  const results: ScoutSignal[] = [];
+
+  await Promise.allSettled(
+    YOUTUBE_CHANNELS.map(async (channel) => {
+      const url = `https://www.youtube.com/feeds/videos.xml?channel_id=${channel.id}`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'FlimfyBoxScout/1.0' },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!res.ok) return;
+      const xml = await res.text();
+      const entries = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
+      for (const entry of entries.slice(0, 3)) {
+        const title = decodeHtmlEntities(entry.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '');
+        const videoId = (entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1] || '').trim();
+        const published = (entry.match(/<published>([^<]+)<\/published>/)?.[1] || '').trim();
+        if (!title || !videoId) continue;
+        const { isHypeEvent, hypeStage } = detectHype(title);
+        results.push({
+          id: makeId('yt', videoId),
+          source: `YouTube · ${channel.name}`,
+          category: 'trailer',
+          title,
+          summary: `Official video upload on ${channel.name} — ready for instant Hinglish reaction & poll.`,
+          url: `https://www.youtube.com/watch?v=${videoId}`,
+          publishedAt: published || new Date().toISOString(),
+          isHypeEvent: isHypeEvent || /trailer|teaser|look|promo/i.test(title),
+          hypeStage: /trailer|teaser|special look|official/i.test(title) ? 'post_release' : hypeStage,
+          isVerifiedLive: true,
+        });
+      }
+    })
+  );
+
+  return results;
+}
+
+const TELEGRAM_HANDLE_REGEX = /^[A-Za-z0-9_]{4,32}$/;
+
+export function extractPublicTelegramHandle(input: string): {
+  handle: string | null;
+  error?: string;
+} {
+  const raw = String(input || '').trim();
+  if (!raw) return { handle: null, error: 'Enter a public Telegram channel link or @username.' };
+
+  // Detect private invite links or numeric channel IDs clearly
+  if (/t\.me\/(\+|joinchat\/)/i.test(raw) || /^-\d{6,}$/.test(raw)) {
+    return {
+      handle: null,
+      error:
+        'Private invite links (t.me/+...) and numeric -100 IDs cannot be monitored via t.me/s/ without a userbot. Use a public channel link (t.me/username) or @username.',
+    };
+  }
+
+  let candidate = raw
+    .replace(/^https?:\/\/(www\.)?(t\.me|telegram\.me)\/(s\/)?/i, '')
+    .replace(/^(t\.me|telegram\.me)\/(s\/)?/i, '')
+    .replace(/^@/, '')
+    .split(/[/?#]/)[0]
+    .trim();
+
+  if (!TELEGRAM_HANDLE_REGEX.test(candidate)) {
+    return {
+      handle: null,
+      error: 'Invalid public username. Paste a link like https://t.me/tseries or @tseries.',
+    };
+  }
+  return { handle: candidate };
+}
+
+export async function verifyPublicTelegramChannel(input: string): Promise<{
+  ok: boolean;
+  handle?: string;
+  title?: string;
+  postCount?: number;
+  latestSnippet?: string;
+  previewUrl?: string;
+  error?: string;
+}> {
+  const parsed = extractPublicTelegramHandle(input);
+  if (!parsed.handle) {
+    return { ok: false, error: parsed.error };
+  }
+  const handle = parsed.handle;
+  const previewUrl = `https://t.me/s/${handle}`;
+
+  try {
+    const res = await fetch(previewUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; FlimfyBoxScout/1.0)' },
+      signal: AbortSignal.timeout(9000),
+    });
+    if (!res.ok) {
+      return { ok: false, handle, error: `Could not reach ${previewUrl} (HTTP ${res.status}).` };
+    }
+    const html = await res.text();
+    const titleRaw =
+      html.match(/<div class="tgme_channel_info_header_title"[^>]*><span[^>]*>([\s\S]*?)<\/span>/)?.[1] ||
+      '';
+    const title = decodeHtmlEntities(titleRaw) || `@${handle}`;
+    const matches = [
+      ...html.matchAll(/<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/g),
+    ];
+    if (matches.length === 0) {
+      return {
+        ok: false,
+        handle,
+        error: `@${handle} is either private, does not exist, or has public web preview disabled.`,
+      };
+    }
+    const latestClean = decodeHtmlEntities(matches[matches.length - 1]?.[1] || '');
+    return {
+      ok: true,
+      handle,
+      title,
+      postCount: matches.length,
+      latestSnippet: latestClean.slice(0, 160),
+      previewUrl,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      handle,
+      error: err instanceof Error ? err.message : 'Network error verifying Telegram channel.',
+    };
+  }
+}
+
+async function fetchPublicTelegramChannels(handles: string[]): Promise<ScoutSignal[]> {
+  const results: ScoutSignal[] = [];
+  const validHandles = handles
+    .map((h) => extractPublicTelegramHandle(h).handle)
+    .filter((h): h is string => Boolean(h))
+    .slice(0, 8);
+
+  await Promise.allSettled(
+    validHandles.map(async (handle) => {
+      // Strictly constructed public Telegram web preview URL (zero userbot, SSRF-safe)
+      const baseUrl = `https://t.me/s/${handle}`;
+      const res = await fetch(baseUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; FlimfyBoxScout/1.0)' },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!res.ok) return;
+      const html = await res.text();
+
+      const blocks = html.split('<div class="tgme_widget_message_wrap').slice(1);
+      for (const block of blocks.slice(-4).reverse()) {
+        const textMatch = block.match(/<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/);
+        const clean = decodeHtmlEntities(textMatch?.[1] || '');
+        if (clean.length < 24) continue;
+        const postHref =
+          block.match(/<a class="tgme_widget_message_date"[^>]*href="(https:\/\/t\.me\/[^"]+)"/)?.[1] ||
+          baseUrl;
+        const datetimeIso =
+          block.match(/<time[^>]*datetime="([^"]+)"/)?.[1] || new Date().toISOString();
+
+        const title = clean.slice(0, 108) + (clean.length > 108 ? '...' : '');
+        const { isHypeEvent, hypeStage } = detectHype(clean);
+        results.push({
+          id: makeId('tg', `${handle}_${postHref}_${title}`),
+          source: `Public Telegram · @${handle}`,
+          category: 'competitor',
+          title,
+          summary: clean.slice(0, 260),
+          url: postHref.startsWith('https://t.me/') ? postHref : baseUrl,
+          publishedAt: datetimeIso,
+          isHypeEvent,
+          hypeStage,
+          isVerifiedLive: true,
+        });
+      }
+    })
+  );
+
+  return results;
+}
+
+async function fetchTmdbTrending(): Promise<ScoutSignal[]> {
+  const apiKey = process.env.TMDB_API_KEY?.trim();
+  if (!apiKey) return [];
+
+  const results: ScoutSignal[] = [];
+  try {
+    const res = await fetch(
+      `https://api.themoviedb.org/3/trending/movie/day?api_key=${encodeURIComponent(apiKey)}&language=en-US`,
+      { signal: AbortSignal.timeout(9000) }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      results?: Array<{
+        id: number;
+        title?: string;
+        overview?: string;
+        release_date?: string;
+        popularity?: number;
+        backdrop_path?: string;
+      }>;
+    };
+    for (const movie of (data.results || []).slice(0, 5)) {
+      if (!movie.title) continue;
+      results.push({
+        id: makeId('tmdb', `${movie.id}`),
+        source: 'TMDB Free API · Trending',
+        category: 'tmdb',
+        title: `${movie.title} (${(movie.release_date || 'TBA').slice(0, 4)})`,
+        summary: (movie.overview || '').slice(0, 220),
+        url: `https://www.themoviedb.org/movie/${movie.id}`,
+        publishedAt: movie.release_date || new Date().toISOString(),
+        isHypeEvent: (movie.popularity || 0) > 85,
+        hypeStage: 'standard',
+        isVerifiedLive: true,
+        backdropUrl: movie.backdrop_path ? `https://image.tmdb.org/t/p/w1280${movie.backdrop_path}` : undefined,
+      });
+    }
+  } catch {
+    return [];
+  }
+  return results;
+}
+
+export async function runLiveScout(competitorHandles: string[]): Promise<ScoutSignal[]> {
+  const festivalSignals = getFestivalSignals();
+  const [news, yt, tg, tmdb] = await Promise.all([
+    fetchGoogleNews(),
+    fetchYouTubeTrailers(),
+    fetchPublicTelegramChannels(competitorHandles),
+    fetchTmdbTrending(),
+  ]);
+
+  const merged = [...festivalSignals, ...yt, ...tmdb, ...news, ...tg];
+
+  // Deduplicate by ID and sort hype/festival first
+  const seen = new Set<string>();
+  const unique = merged.filter((s) => {
+    if (seen.has(s.id)) return false;
+    seen.add(s.id);
+    return true;
+  });
+
+  unique.sort((a, b) => {
+    if (a.category === 'festival' && b.category !== 'festival') return -1;
+    if (b.category === 'festival' && a.category !== 'festival') return 1;
+    if (a.isHypeEvent !== b.isHypeEvent) return a.isHypeEvent ? -1 : 1;
+    return 0;
+  });
+
+  return unique.slice(0, 28);
+}

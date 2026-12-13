@@ -1,0 +1,823 @@
+import crypto from 'node:crypto';
+import {
+  callFreeTierJsonLlm,
+  humanizePollOptions,
+  humanizePollQuestion,
+} from './ai.ts';
+import {
+  fetchLatestStandardDbMovies,
+  type RichDbMovie,
+} from './dostGrounding.ts';
+import {
+  getTodayIstDate,
+  getTopMissingMovies,
+  isTopicInMemory7d,
+  maybeSendGroupBridgeTeaser,
+  pruneGroupChatter24h,
+  recordMemory7d,
+} from './memoryBridge.ts';
+import { runLiveScout } from './scout.ts';
+import { loadDraftPosterPng, loadWorkspace, saveWorkspace } from './store.ts';
+import type {
+  BrainActionType,
+  BrainDecisionLog,
+  DraftItem,
+  ScoutSignal,
+  WorkspaceState,
+} from '../src/types.ts';
+
+const VALID_ACTIONS = new Set<BrainActionType>([
+  'POST_BREAKING_NEWS',
+  'SPOTLIGHT_DB_MOVIE',
+  'POST_FUNNY_POLL_OR_DEBATE',
+  'CROSS_PROMO_GROUP_TO_CHANNEL',
+  'DO_NOTHING_WAIT',
+]);
+
+let brainCycleRunning = false;
+
+export function isBrainCycleRunning(): boolean {
+  return brainCycleRunning;
+}
+
+function getIstContextNow() {
+  const now = new Date();
+  const dateIst = getTodayIstDate();
+  const dayOfWeek = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    weekday: 'long',
+  }).format(now);
+  const timeLabel = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(now);
+  const hour24 = Number(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      hour12: false,
+    }).format(now)
+  );
+  const dayPart =
+    hour24 >= 5 && hour24 < 12
+      ? 'Morning'
+      : hour24 >= 12 && hour24 < 17
+        ? 'Afternoon'
+        : hour24 >= 17 && hour24 < 22
+          ? 'Evening / Prime Time'
+          : 'Late Night';
+  const isWeekend = dayOfWeek === 'Saturday' || dayOfWeek === 'Sunday' || dayOfWeek === 'Friday';
+  return {
+    dateIst,
+    dayOfWeek,
+    timeLabel,
+    hour24,
+    dayPart,
+    isWeekend,
+    istClockLabel: `${dayOfWeek.slice(0, 3)}, ${dateIst} · ${timeLabel} IST`,
+  };
+}
+
+function cleanShortCaption(raw: string): string {
+  let text = String(raw || '').trim();
+  if (!text) return '';
+  text = text
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .replace(/\*(.*?)\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/#[A-Za-z0-9_]+/g, '')
+    .replace(/\s*[—–]\s*/g, ', ')
+    .replace(/^(bhai\s+log[,!:\s]+|doston[,!:\s]+|hello\s+everyone[,!:\s]+)/i, '')
+    .trim();
+  const lines = text
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 2);
+  text = lines.join('\n');
+
+  const emojiRe = /\p{Extended_Pictographic}/gu;
+  let count = 0;
+  text = text.replace(emojiRe, (m) => {
+    count += 1;
+    return count <= 1 ? m : '';
+  });
+
+  const words = text.split(/\s+/);
+  if (words.length > 26) {
+    text = words.slice(0, 24).join(' ').replace(/[,;:\s]+$/, '').trim();
+  }
+  return text;
+}
+
+function formatCleanRating(raw?: string): string {
+  if (!raw) return '';
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0 && n <= 10) return `${n.toFixed(1)}/10`;
+  return raw;
+}
+
+function buildDbSpotlightCaption(movie: RichDbMovie, hypeLine: string): string {
+  const header = `🎬 ${movie.title}${movie.year ? ` (${movie.year})` : ''}`;
+  const cleanRating = formatCleanRating(movie.rating);
+  const badges = [
+    cleanRating ? `⭐ ${cleanRating}` : '',
+    movie.genre || '',
+    movie.language || '',
+  ].filter(Boolean);
+  const lines = [header];
+  if (badges.length > 0) lines.push(badges.join(' · '));
+  if (hypeLine) lines.push('', hypeLine);
+  return lines.join('\n').slice(0, 1024);
+}
+
+async function tgJson(
+  token: string,
+  method: string,
+  body: Record<string, unknown>
+): Promise<{ ok: boolean; result?: Record<string, unknown>; description?: string }> {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text();
+    try {
+      return JSON.parse(text) as { ok: boolean; result?: Record<string, unknown>; description?: string };
+    } catch {
+      return { ok: false, description: text };
+    }
+  } catch (err) {
+    return { ok: false, description: err instanceof Error ? err.message : 'Telegram error' };
+  }
+}
+
+async function fetchSafePosterBuffer(url: string | undefined): Promise<{ buffer: Buffer; mime: string; ext: string } | null> {
+  if (!url || !url.startsWith('https://')) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const allowed =
+      host === 'image.tmdb.org' ||
+      host.endsWith('.ytimg.com') ||
+      host === 'i.ytimg.com' ||
+      host.endsWith('.googleusercontent.com') ||
+      host.endsWith('.telesco.pe') ||
+      host.endsWith('.amazonaws.com') ||
+      host.endsWith('.cloudfront.net') ||
+      host.endsWith('.onrender.com');
+    if (!allowed) return null;
+
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'FlimfyBoxBrain/1.0' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength < 1000 || arr.byteLength > 8 * 1024 * 1024) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const isPng = ct.includes('png');
+    return {
+      buffer: Buffer.from(arr),
+      mime: isPng ? 'image/png' : 'image/jpeg',
+      ext: isPng ? 'png' : 'jpg',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function tgSendPhotoOrText(params: {
+  token: string;
+  chatId: string;
+  caption: string;
+  draftId?: string;
+  imageUrl?: string;
+  replyMarkup?: Record<string, unknown>;
+}): Promise<{ ok: boolean; messageId?: number; description?: string }> {
+  const savedPng = params.draftId ? loadDraftPosterPng(params.draftId) : null;
+  if (savedPng) {
+    const form = new FormData();
+    form.append('chat_id', params.chatId);
+    form.append('caption', params.caption.slice(0, 1024));
+    if (params.replyMarkup) form.append('reply_markup', JSON.stringify(params.replyMarkup));
+    form.append('photo', new Blob([new Uint8Array(savedPng)], { type: 'image/png' }), 'poster.png');
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${params.token}/sendPhoto`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(20000),
+      });
+      const parsed = (await res.json()) as { ok?: boolean; result?: { message_id?: number }; description?: string };
+      if (res.ok && parsed.ok) return { ok: true, messageId: parsed.result?.message_id };
+    } catch {
+      // Fall through
+    }
+  }
+
+  if (params.imageUrl) {
+    const fetched = await fetchSafePosterBuffer(params.imageUrl);
+    if (fetched) {
+      const form = new FormData();
+      form.append('chat_id', params.chatId);
+      form.append('caption', params.caption.slice(0, 1024));
+      if (params.replyMarkup) form.append('reply_markup', JSON.stringify(params.replyMarkup));
+      form.append(
+        'photo',
+        new Blob([new Uint8Array(fetched.buffer)], { type: fetched.mime }),
+        `flimfybox.${fetched.ext}`
+      );
+      try {
+        const res = await fetch(`https://api.telegram.org/bot${params.token}/sendPhoto`, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(20000),
+        });
+        const parsed = (await res.json()) as { ok?: boolean; result?: { message_id?: number }; description?: string };
+        if (res.ok && parsed.ok) return { ok: true, messageId: parsed.result?.message_id };
+      } catch {
+        // Fall through
+      }
+    }
+  }
+
+  const msgRes = await tgJson(params.token, 'sendMessage', {
+    chat_id: params.chatId,
+    text: params.caption.slice(0, 4096),
+    ...(params.replyMarkup ? { reply_markup: params.replyMarkup } : {}),
+  });
+  return {
+    ok: msgRes.ok,
+    messageId: Number(msgRes.result?.message_id || 0) || undefined,
+    description: msgRes.description,
+  };
+}
+
+async function tgSendPollSafe(params: {
+  token: string;
+  chatId: string;
+  question: string;
+  options: string[];
+  replyToMessageId?: number;
+}): Promise<{ delivered: boolean; messageId?: number }> {
+  const cleanOptions = params.options.map((o) => String(o || '').trim().slice(0, 100)).filter(Boolean).slice(0, 10);
+  const cleanQuestion = String(params.question || '').trim().slice(0, 300);
+  if (!cleanQuestion || cleanOptions.length < 2) return { delivered: false };
+
+  const attempt = async (withReply: boolean) =>
+    tgJson(params.token, 'sendPoll', {
+      chat_id: params.chatId,
+      question: cleanQuestion,
+      options: cleanOptions.map((text) => ({ text })),
+      is_anonymous: true,
+      ...(withReply && params.replyToMessageId
+        ? { reply_parameters: { message_id: params.replyToMessageId, allow_sending_without_reply: true } }
+        : {}),
+    });
+
+  const first = await attempt(Boolean(params.replyToMessageId));
+  if (first.ok) return { delivered: true, messageId: Number(first.result?.message_id || 0) || undefined };
+  if (params.replyToMessageId) {
+    const second = await attempt(false);
+    if (second.ok) return { delivered: true, messageId: Number(second.result?.message_id || 0) || undefined };
+  }
+  return { delivered: false };
+}
+
+const BRAIN_SYSTEM_PROMPT = `You are the Autonomous Executive Brain & Channel Owner of FlimfyBox, an Indian cinema Telegram channel + movie community.
+Every 2 hours you OBSERVE all live context (IST time/day/festivals, 24h Group chat topics & requested movies, latest newly added standard-tier FlimfyBox DB movies, fresh live Scout news/trailers, 7-day no-repeat memory, and your own recent decisions today) and THINK like a smart real human Indian Telegram admin — NOT a spammy RSS bot!
+
+Pick EXACTLY ONE tool from these 5 actions:
+1. "POST_BREAKING_NEWS" — ONLY if there is a genuinely viral, fresh headline/trailer today in freshSignals AND you haven't just posted breaking news in the last cycle. Must supply "signalId" from freshSignals.
+2. "SPOTLIGHT_DB_MOVIE" — Pick ONE real movie from latestDbMovies (prefer one matching Group chatter/vibe or newly added gem NOT in 7-day memory!). We will automatically attach its real poster + "📤 Click Here To Download 📤" button. Must supply "movieId" from latestDbMovies.
+3. "POST_FUNNY_POLL_OR_DEBATE" — Relatable everyday Indian cinema banter + blunt 2-3 option plain-text poll (ideal for evenings, weekends, or when news is slow).
+4. "CROSS_PROMO_GROUP_TO_CHANNEL" — ONLY if the Group has been active, bridge daily cap still has room, and we haven't promoted the channel in the group recently.
+5. "DO_NOTHING_WAIT" — Smart human restraint! Choose this during dead late-night hours (00:30-07:30 IST), or if we already posted very recently, or if nothing feels exciting enough right now.
+
+STRICT WRITING STYLE (NO AI SLOP):
+- reasoningHinglish: 1-2 short natural plain-Hinglish sentences explaining HOW & WHY you decided (e.g. "Group mein aaj thriller ki baat chal rahi thi aur subah news post ho chuki hai, isliye DB se Maharaja spotlight choose kiya").
+- caption: Ultra-short 1-2 casual Hinglish lines (10-22 words max, max 1 emoji, ZERO hashtags, ZERO markdown *, ZERO em-dash —, ZERO "Bhai log").
+- pollQuestion: 3-8 blunt everyday Hinglish words (ZERO emojis). Only include if posting news/poll.
+- pollOptions: 2 or 3 ultra-short plain-text options (1-4 words each, ZERO emojis).
+
+Return STRICT JSON ONLY with keys:
+{
+  "action": "POST_BREAKING_NEWS" | "SPOTLIGHT_DB_MOVIE" | "POST_FUNNY_POLL_OR_DEBATE" | "CROSS_PROMO_GROUP_TO_CHANNEL" | "DO_NOTHING_WAIT",
+  "reasoningHinglish": "short plain Hinglish explanation of WHY",
+  "signalId": "exact signal id if POST_BREAKING_NEWS else empty string",
+  "movieId": "exact movie id if SPOTLIGHT_DB_MOVIE else empty string",
+  "kicker": "1-2 word uppercase label like DB SPOTLIGHT or BREAKING or FRIDAY DEBATE",
+  "headline": "punchy 3-6 word title",
+  "subline": "short 4-7 word subline",
+  "caption": "ultra-short 1-2 line Hinglish caption (max 22 words)",
+  "pollQuestion": "blunt 3-8 word poll question or empty string",
+  "pollOptions": ["opt1", "opt2", "opt3"]
+}`;
+
+interface BrainDecisionPayload {
+  action: BrainActionType;
+  reasoningHinglish: string;
+  signalId?: string;
+  movieId?: string;
+  kicker?: string;
+  headline?: string;
+  subline?: string;
+  caption?: string;
+  pollQuestion?: string;
+  pollOptions?: string[];
+}
+
+export async function runExecutiveBrainCycle(params: {
+  trigger: 'auto_2h' | 'manual_dashboard' | 'admin_pm_command';
+  forceFreshScout?: boolean;
+}): Promise<{
+  ok: boolean;
+  busy?: boolean;
+  log?: BrainDecisionLog;
+  draft?: DraftItem;
+  state: WorkspaceState;
+}> {
+  if (brainCycleRunning) {
+    return { ok: false, busy: true, state: loadWorkspace() };
+  }
+  brainCycleRunning = true;
+
+  try {
+    const state = loadWorkspace();
+    const ist = getIstContextNow();
+
+    // ==================== 1. OBSERVE ====================
+    // a) Live Scout signals (refresh if forced, empty, or > 25 mins old)
+    const scoutAgeMs = state.lastScoutedAt
+      ? Date.now() - new Date(state.lastScoutedAt).getTime()
+      : Infinity;
+    let allSignals = state.lastSignals || [];
+    if (params.forceFreshScout || allSignals.length === 0 || scoutAgeMs > 25 * 60 * 1000) {
+      const rawSignals = await runLiveScout(state.competitorHandles);
+      allSignals = rawSignals.map((s) => ({
+        ...s,
+        recentlyCovered: isTopicInMemory7d(state.memory7d, { topic: s.title, sourceUrl: s.url }),
+      }));
+      state.lastSignals = allSignals;
+      state.lastScoutedAt = new Date().toISOString();
+    }
+
+    const freshSignals: ScoutSignal[] = allSignals
+      .filter(
+        (s) =>
+          s.isVerifiedLive &&
+          s.url.startsWith('https://') &&
+          !s.recentlyCovered &&
+          !isTopicInMemory7d(state.memory7d, { topic: s.title, sourceUrl: s.url })
+      )
+      .slice(0, 12);
+
+    const festivalSignal = allSignals.find((s) => s.category === 'festival');
+    const festivalOrWeekend = festivalSignal
+      ? festivalSignal.title
+      : ist.isWeekend
+        ? `${ist.dayOfWeek} Weekend Vibe`
+        : `${ist.dayOfWeek} Weekday`;
+
+    // b) Latest standard-tier movies from FlimfyBox read-only DB (NEVER adult/explicit)
+    const rawDbMovies = await fetchLatestStandardDbMovies(12);
+    const freshDbMovies = rawDbMovies.filter(
+      (m) => !isTopicInMemory7d(state.memory7d, { topic: m.title })
+    );
+    const candidateDbMovies = freshDbMovies.length > 0 ? freshDbMovies : rawDbMovies;
+
+    // c) Recent 24h Group chatter & Top Missing Movie Requests
+    const groupChatter = pruneGroupChatter24h(state.recentGroupChatter24h);
+    state.recentGroupChatter24h = groupChatter;
+    const topMissing = getTopMissingMovies(state.missingRequests, 6);
+
+    // d) Persistent 7-day Memory & Recent Brain Decisions
+    const recentMemory = state.memory7d.slice(0, 15);
+    const recentDecisions = (state.brainLogs || []).slice(0, 8);
+    const bridgeRemaining = Math.max(0, state.groupBridge.maxPerDay - state.groupBridge.sentTodayCount);
+
+    // ==================== 2. THINK & DECIDE ====================
+    const observationBrief = [
+      `CURRENT IST CLOCK: ${ist.istClockLabel} (${ist.dayPart}) | Vibe: ${festivalOrWeekend}`,
+      `CHANNEL: ${state.channelHandle} | MODE: ${state.mode === 'autopilot' ? 'Full Autopilot' : '1-Tap Boss Approval'}`,
+      `GROUP -> CHANNEL BRIDGE BUDGET TODAY: ${state.groupBridge.enabled ? `${bridgeRemaining} left (${state.groupBridge.sentTodayCount}/${state.groupBridge.maxPerDay} used)` : 'PAUSED'}`,
+      '',
+      `A) RECENT 24H GROUP CHATTER (${groupChatter.length} msgs):`,
+      groupChatter.length > 0
+        ? groupChatter.slice(0, 10).map((m) => `- ${m.authorName}: "${m.text}"`).join('\n')
+        : '- (Group quiet recently)',
+      '',
+      `B) TOP MISSING MOVIE REQUESTS FROM GROUP:`,
+      topMissing.length > 0
+        ? topMissing.map((m) => `- ${m.title} (${m.count}x requested)`).join('\n')
+        : '- (None logged yet)',
+      '',
+      `C) LATEST NEWLY ADDED FLIMFYBOX DB MOVIES (standard tier ONLY, ready with real poster + download button):`,
+      candidateDbMovies.length > 0
+        ? candidateDbMovies
+            .slice(0, 10)
+            .map(
+              (m) =>
+                `- [movieId=${m.id}] ${m.title}${m.year ? ` (${m.year})` : ''} | ${m.genre || 'Cinema'} | ${m.language || 'Hindi/Eng'} | Rating: ${formatCleanRating(m.rating) || 'N/A'}`
+            )
+            .join('\n')
+        : '- (DB movies unavailable right now — do NOT pick SPOTLIGHT_DB_MOVIE)',
+      '',
+      `D) FRESH LIVE SCOUT SIGNALS (not in 7-day memory):`,
+      freshSignals.length > 0
+        ? freshSignals
+            .slice(0, 10)
+            .map((s) => `- [signalId=${s.id}] [${s.category}${s.isHypeEvent ? ' HYPE' : ''}] ${s.title} (${s.source})`)
+            .join('\n')
+        : '- (No fresh breaking signals right now)',
+      '',
+      `E) 7-DAY NO-REPEAT MEMORY (already covered — DO NOT REPEAT):`,
+      recentMemory.length > 0
+        ? recentMemory.map((m) => `- [${m.kind}] ${m.topic}`).join('\n')
+        : '- (Empty)',
+      '',
+      `F) YOUR RECENT BRAIN DECISIONS TODAY/LATELY:`,
+      recentDecisions.length > 0
+        ? recentDecisions
+            .slice(0, 6)
+            .map((d) => `- ${d.istClockLabel}: ${d.action}${d.chosenTitle ? ` (${d.chosenTitle})` : ''} -> "${d.reasoningHinglish}"`)
+            .join('\n')
+        : '- (First Executive Brain cycle!)',
+      '',
+      params.trigger === 'manual_dashboard' || params.trigger === 'admin_pm_command'
+        ? 'NOTE: Boss manually clicked Run Brain Cycle right now. Still think genuinely like a sharp editor, prefer an exciting concrete action (SPOTLIGHT_DB_MOVIE, POST_BREAKING_NEWS, or POST_FUNNY_POLL_OR_DEBATE) unless genuinely nothing makes sense.'
+        : 'NOTE: Automatic 2-hour autonomous check. If it is late night (00:30-07:30 IST) or you just posted <2h ago and nothing is viral, choose DO_NOTHING_WAIT like a real human.',
+    ].join('\n');
+
+    const { parsed, engineUsed } = await callFreeTierJsonLlm(BRAIN_SYSTEM_PROMPT, observationBrief);
+    const rawDecision = parsed as Partial<BrainDecisionPayload>;
+
+    let action: BrainActionType = VALID_ACTIONS.has(rawDecision.action as BrainActionType)
+      ? (rawDecision.action as BrainActionType)
+      : 'DO_NOTHING_WAIT';
+
+    // Validate selected IDs strictly against real observed items (never hallucinate IDs!)
+    let chosenSignal: ScoutSignal | undefined;
+    let chosenMovie: RichDbMovie | undefined;
+
+    if (action === 'POST_BREAKING_NEWS') {
+      chosenSignal =
+        freshSignals.find((s) => s.id === rawDecision.signalId) ||
+        freshSignals.find((s) => s.isHypeEvent) ||
+        freshSignals[0];
+      if (!chosenSignal) {
+        action = candidateDbMovies.length > 0 ? 'SPOTLIGHT_DB_MOVIE' : 'POST_FUNNY_POLL_OR_DEBATE';
+      }
+    }
+
+    if (action === 'SPOTLIGHT_DB_MOVIE') {
+      chosenMovie =
+        candidateDbMovies.find((m) => String(m.id) === String(rawDecision.movieId || '')) ||
+        candidateDbMovies[0];
+      if (!chosenMovie) {
+        action = freshSignals.length > 0 ? 'POST_BREAKING_NEWS' : 'POST_FUNNY_POLL_OR_DEBATE';
+        if (action === 'POST_BREAKING_NEWS') chosenSignal = freshSignals[0];
+      }
+    }
+
+    if (action === 'CROSS_PROMO_GROUP_TO_CHANNEL' && (!state.groupBridge.enabled || bridgeRemaining <= 0)) {
+      action = 'DO_NOTHING_WAIT';
+    }
+
+    const reasoningHinglish =
+      String(rawDecision.reasoningHinglish || '').trim().slice(0, 260) ||
+      (action === 'DO_NOTHING_WAIT'
+        ? 'Abhi koi bada viral update ya strong mood nahi tha, isliye faltu spam karne ke bajay wait kiya.'
+        : action === 'SPOTLIGHT_DB_MOVIE' && chosenMovie
+          ? `Group vibe aur fresh catalog dekh kar FlimfyBox DB se "${chosenMovie.title}" spotlight choose kiya.`
+          : action === 'POST_BREAKING_NEWS' && chosenSignal
+            ? `Aaj ka fresh viral update "${chosenSignal.title}" scout hua, isliye breaking post choose kiya.`
+            : 'Audience engagement garam rakhne ke liye relatable cinema poll/debate choose kiya.');
+
+    // ==================== 3. ACT ====================
+    const token = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
+    const adminId = process.env.TELEGRAM_ADMIN_ID?.trim() || '';
+    const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim() || '';
+
+    let executionOutcome: BrainDecisionLog['executionOutcome'] = 'waited';
+    let outcomeDetail = 'Waiting for next 2-hour cycle.';
+    let chosenTitle: string | undefined;
+    let chosenMovieId: string | undefined;
+    let createdDraft: DraftItem | undefined;
+
+    if (action === 'DO_NOTHING_WAIT') {
+      executionOutcome = 'waited';
+      outcomeDetail = 'Chose restraint — skipped posting to keep channel quality high.';
+      if (token && adminId && params.trigger === 'admin_pm_command') {
+        await tgJson(token, 'sendMessage', {
+          chat_id: adminId,
+          text: `🧠 AI Brain Decision: DO_NOTHING_WAIT\n\nSoch: ${reasoningHinglish}`,
+        });
+      }
+    } else if (action === 'CROSS_PROMO_GROUP_TO_CHANNEL') {
+      const latestPub = state.queue.find((d) => d.status === 'published');
+      const promoHeadline =
+        String(rawDecision.headline || '').trim() ||
+        latestPub?.headline ||
+        freshSignals[0]?.title ||
+        'Aaj ka cinema poll & update';
+      chosenTitle = promoHeadline;
+
+      const bridge = await maybeSendGroupBridgeTeaser({
+        state,
+        headline: promoHeadline,
+        kicker: latestPub?.kicker,
+        hasPoll: true,
+        isHype: true,
+        channelMessageId: latestPub?.telegramPhotoMessageId,
+      });
+
+      if (bridge.sent) {
+        executionOutcome = 'bridged_to_group';
+        outcomeDetail = `Sent Group teaser with "${bridge.buttonLabel || 'Join Channel'}" button.`;
+        if (token && adminId) {
+          await tgJson(token, 'sendMessage', {
+            chat_id: adminId,
+            text: `🧠 Brain Decision: CROSS_PROMO_GROUP_TO_CHANNEL\nSoch: ${reasoningHinglish}\n\n✅ Group mein teaser chala gaya (${bridge.buttonLabel}).`,
+          });
+        }
+      } else {
+        executionOutcome = 'waited';
+        outcomeDetail = bridge.skippedReason || 'Bridge skipped due to cooldown/cap.';
+      }
+    } else {
+      // Action produces a real content DraftItem:
+      // SPOTLIGHT_DB_MOVIE | POST_BREAKING_NEWS | POST_FUNNY_POLL_OR_DEBATE
+      let draft: DraftItem;
+      let imageUrl: string | undefined;
+
+      if (action === 'SPOTLIGHT_DB_MOVIE' && chosenMovie) {
+        chosenTitle = chosenMovie.title;
+        chosenMovieId = chosenMovie.id;
+        imageUrl = chosenMovie.posterUrl;
+        const hypeLine =
+          cleanShortCaption(String(rawDecision.caption || '')) ||
+          `${chosenMovie.title} abhi FlimfyBox pe full HD mein ready hai, miss mat karna 🔥`;
+        const fullMovieCaption = buildDbSpotlightCaption(chosenMovie, hypeLine);
+
+        draft = {
+          id: `brain_${crypto.randomBytes(5).toString('hex')}`,
+          status: 'pending',
+          createdAt: new Date().toISOString(),
+          sourceTitle: chosenMovie.title,
+          sourceLabel: 'FlimfyBox DB Spotlight',
+          sourceUrl: chosenMovie.watchUrl,
+          sourceCategory: 'tmdb',
+          isVerifiedLive: true,
+          hypeStage: 'standard',
+          kicker: String(rawDecision.kicker || 'DB SPOTLIGHT').toUpperCase().slice(0, 22),
+          headline: `${chosenMovie.title}${chosenMovie.year ? ` (${chosenMovie.year})` : ''}`,
+          subline: [chosenMovie.genre, chosenMovie.language].filter(Boolean).join(' · ') || 'Watch on FlimfyBox',
+          caption: fullMovieCaption,
+          pollQuestion: '',
+          pollOptions: [],
+          posterTheme: 'premiere',
+          backdropPreset: 'premiere',
+          engineUsed,
+          brainAction: action,
+          brainReasoning: reasoningHinglish,
+          downloadLabel: '📤 Click Here To Download 📤',
+          downloadUrl: chosenMovie.watchUrl,
+          posterUrl: chosenMovie.posterUrl,
+        };
+      } else if (action === 'POST_BREAKING_NEWS' && chosenSignal) {
+        chosenTitle = chosenSignal.title;
+        imageUrl = chosenSignal.backdropUrl;
+        const shortCap =
+          cleanShortCaption(String(rawDecision.caption || '')) ||
+          `${chosenSignal.title} ka fresh update aa gaya hai, hype next level hai 🔥`;
+        const pQ = humanizePollQuestion(String(rawDecision.pollQuestion || ''));
+        const pOpts = humanizePollOptions(rawDecision.pollOptions);
+
+        draft = {
+          id: `brain_${crypto.randomBytes(5).toString('hex')}`,
+          status: 'pending',
+          createdAt: new Date().toISOString(),
+          sourceTitle: chosenSignal.title,
+          sourceLabel: chosenSignal.source,
+          sourceUrl: chosenSignal.url,
+          sourceCategory: chosenSignal.category,
+          isVerifiedLive: true,
+          hypeStage: chosenSignal.hypeStage,
+          kicker: String(rawDecision.kicker || 'BREAKING UPDATE').toUpperCase().slice(0, 22),
+          headline: String(rawDecision.headline || chosenSignal.title).slice(0, 64),
+          subline: String(rawDecision.subline || 'Fresh Cinema Desk').slice(0, 60),
+          caption: shortCap,
+          pollQuestion: pOpts.length >= 2 ? pQ : '',
+          pollOptions: pOpts.length >= 2 ? pOpts : [],
+          posterTheme: chosenSignal.isHypeEvent ? 'hype' : 'ott',
+          backdropPreset: chosenSignal.isHypeEvent ? 'blockbuster' : 'thriller',
+          engineUsed,
+          brainAction: action,
+          brainReasoning: reasoningHinglish,
+          posterUrl: chosenSignal.backdropUrl,
+        };
+      } else {
+        // POST_FUNNY_POLL_OR_DEBATE
+        const debateHeadline = String(rawDecision.headline || 'Aaj Raat Ka Cinema Debate').slice(0, 64);
+        chosenTitle = debateHeadline;
+        const shortCap =
+          cleanShortCaption(String(rawDecision.caption || '')) ||
+          'Sach batana bhai, kaunsi movie bina bore hue 10 baar dekh sakte ho? 🍿';
+        const pQ =
+          humanizePollQuestion(String(rawDecision.pollQuestion || '')) ||
+          'Aaj raat kya dekhne ka mood hai?';
+        const pOpts = humanizePollOptions(rawDecision.pollOptions);
+        const safeOpts = pOpts.length >= 2 ? pOpts : ['Mind-bending thriller', 'Desi comedy', 'Mass action'];
+
+        draft = {
+          id: `brain_${crypto.randomBytes(5).toString('hex')}`,
+          status: 'pending',
+          createdAt: new Date().toISOString(),
+          sourceTitle: debateHeadline,
+          sourceLabel: 'Executive Brain · Community Debate',
+          sourceUrl: `https://t.me/${state.groupBridge.publicChannelHandle || 'FlimfyBoxx'}`,
+          sourceCategory: 'festival',
+          isVerifiedLive: true,
+          hypeStage: 'standard',
+          kicker: String(rawDecision.kicker || 'CINEMA ADDA').toUpperCase().slice(0, 22),
+          headline: debateHeadline,
+          subline: String(rawDecision.subline || 'Vote & Drop Your Pick').slice(0, 60),
+          caption: shortCap,
+          pollQuestion: pQ,
+          pollOptions: safeOpts,
+          posterTheme: 'festival',
+          backdropPreset: 'diwali',
+          engineUsed,
+          brainAction: 'POST_FUNNY_POLL_OR_DEBATE',
+          brainReasoning: reasoningHinglish,
+        };
+      }
+
+      createdDraft = draft;
+      state.queue = [draft, ...state.queue].slice(0, 30);
+
+      // Dispatch based on mode (Full Autopilot vs 1-Tap Admin PM Approval)
+      if (state.mode === 'autopilot' && token && channelId) {
+        const channelCaption =
+          action === 'SPOTLIGHT_DB_MOVIE'
+            ? draft.caption
+            : `${draft.kicker}\n${draft.headline}\n\n${draft.caption}`;
+        const replyMarkup =
+          draft.downloadUrl && draft.downloadLabel
+            ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
+            : undefined;
+
+        const sent = await tgSendPhotoOrText({
+          token,
+          chatId: channelId,
+          caption: channelCaption,
+          draftId: draft.id,
+          imageUrl,
+          replyMarkup,
+        });
+
+        if (sent.ok) {
+          draft.status = 'published';
+          draft.publishedAt = new Date().toISOString();
+          draft.telegramDelivered = true;
+          draft.telegramPhotoMessageId = sent.messageId;
+
+          let pollOk = false;
+          if (draft.pollQuestion && draft.pollOptions.length >= 2) {
+            const pRes = await tgSendPollSafe({
+              token,
+              chatId: channelId,
+              question: draft.pollQuestion,
+              options: draft.pollOptions,
+              replyToMessageId: sent.messageId,
+            });
+            pollOk = pRes.delivered;
+          }
+
+          state.memory7d = recordMemory7d(state.memory7d, {
+            kind:
+              action === 'SPOTLIGHT_DB_MOVIE'
+                ? 'movie_rec'
+                : draft.sourceCategory === 'trailer'
+                  ? 'trailer'
+                  : 'news',
+            topic: draft.sourceTitle || draft.headline,
+            sourceUrl: draft.sourceUrl,
+          });
+
+          try {
+            await maybeSendGroupBridgeTeaser({
+              state,
+              headline: draft.headline,
+              kicker: draft.kicker,
+              hasPoll: pollOk,
+              isHype: action === 'POST_BREAKING_NEWS' || action === 'SPOTLIGHT_DB_MOVIE',
+              channelMessageId: sent.messageId,
+            });
+          } catch {
+            // Non-fatal
+          }
+
+          executionOutcome = 'published_channel';
+          outcomeDetail = `Autopilot published "${draft.headline}" live to channel${pollOk ? ' + poll' : ''}.`;
+
+          if (adminId) {
+            await tgJson(token, 'sendMessage', {
+              chat_id: adminId,
+              text: `🧠 Brain Autopilot Published (${action})\n\nSoch: ${reasoningHinglish}\n\n✅ Live on Channel: ${draft.headline}`,
+            });
+          }
+        } else {
+          executionOutcome = 'failed';
+          outcomeDetail = sent.description || 'Channel publish failed.';
+        }
+      } else if (token && adminId) {
+        // 1-Tap Admin PM Approval Preview WITH transparent Brain Thought!
+        const pmLines = [
+          `🧠 AI Brain Decision: ${action}`,
+          `Soch: ${reasoningHinglish}`,
+          '',
+          action === 'SPOTLIGHT_DB_MOVIE' ? draft.caption : `[${draft.kicker}] ${draft.headline}\n${draft.caption}`,
+        ];
+        if (draft.downloadLabel && draft.downloadUrl) {
+          pmLines.push('', `Button on Channel: [${draft.downloadLabel}]`);
+        }
+        if (draft.pollQuestion && draft.pollOptions.length >= 2) {
+          pmLines.push(
+            '',
+            `📊 Poll: ${draft.pollQuestion}`,
+            ...draft.pollOptions.map((o, i) => `${i + 1}. ${o}`)
+          );
+        }
+
+        const pmRes = await tgSendPhotoOrText({
+          token,
+          chatId: adminId,
+          caption: pmLines.join('\n').slice(0, 1024),
+          draftId: draft.id,
+          imageUrl,
+          replyMarkup: {
+            inline_keyboard: [
+              [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${draft.id}` }],
+              [
+                { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
+                { text: '❌ Skip', callback_data: `skip:${draft.id}` },
+              ],
+            ],
+          },
+        });
+
+        draft.adminPmSent = pmRes.ok;
+        executionOutcome = pmRes.ok ? 'sent_admin_pm' : 'failed';
+        outcomeDetail = pmRes.ok
+          ? `Sent "${draft.headline}" preview + Brain thought to Admin PM for 1-Tap Approval.`
+          : pmRes.description || 'Failed to deliver preview to Admin PM.';
+      } else {
+        executionOutcome = 'sent_admin_pm';
+        outcomeDetail = `Queued "${draft.headline}" in Boss Desk (configure Telegram to deliver PM preview).`;
+      }
+
+      state.queue[0] = draft;
+    }
+
+    // ==================== 4. REMEMBER ====================
+    const decisionLog: BrainDecisionLog = {
+      id: `blog_${crypto.randomBytes(4).toString('hex')}`,
+      decidedAt: new Date().toISOString(),
+      istClockLabel: ist.istClockLabel,
+      action,
+      reasoningHinglish,
+      chosenTitle,
+      chosenMovieId,
+      executionOutcome,
+      outcomeDetail,
+      engineUsed,
+      observedSummary: {
+        groupMessages24h: groupChatter.length,
+        latestDbMoviesCount: candidateDbMovies.length,
+        freshSignalsCount: freshSignals.length,
+        memory7dCount: state.memory7d.length,
+        festivalOrWeekend,
+      },
+      trigger: params.trigger,
+    };
+
+    state.brainLogs = [decisionLog, ...(state.brainLogs || [])].slice(0, 30);
+    state.lastBrainCycleAt = decisionLog.decidedAt;
+    saveWorkspace(state);
+
+    return {
+      ok: true,
+      log: decisionLog,
+      draft: createdDraft,
+      state,
+    };
+  } finally {
+    brainCycleRunning = false;
+  }
+}

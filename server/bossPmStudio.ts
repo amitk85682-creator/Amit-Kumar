@@ -1,0 +1,768 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { generateCreativeDraft } from './ai.ts';
+import { lookupRichMovieInFlimfyBoxDb, type RichDbMovie } from './dostGrounding.ts';
+import { maybeSendGroupBridgeTeaser, recordMemory7d } from './memoryBridge.ts';
+import { loadWorkspace, saveWorkspace } from './store.ts';
+
+const DATA_DIR = path.resolve(process.cwd(), '.flimfybox-data');
+const STUDIO_FILE = path.join(DATA_DIR, 'boss-pm-studio.json');
+const PENDING_MEDIA_TTL_MS = 3 * 60 * 1000; // 3 minutes window for follow-up context after forwarded media
+
+const DB_CHECK_INTENT_RE =
+  /\b(db\s*me(?:in)?|database\s*me(?:in)?|db\s+check|check\s+kar(?:o|na)?|flimfybox\s*(?:db|pe|par)\s*(?:hai|check)|hai\s+ya\s+nahi|available\s+hai\s+kya|db\s+mein\s+hai|mil\s+jayegi\s+kya)\b/i;
+
+export interface BossPmStudioPost {
+  postId: string;
+  kind: 'db_movie' | 'media' | 'raw_text' | 'text_post';
+  isRaw: boolean;
+  bossPrompt: string;
+  headline: string;
+  caption: string;
+  mediaType?: 'photo' | 'video' | 'animation' | 'document';
+  mediaFileId?: string;
+  mediaFilename?: string;
+  posterUrl?: string;
+  downloadLabel?: string;
+  downloadUrl?: string;
+  movie?: RichDbMovie;
+}
+
+interface PendingMediaEntry {
+  mediaType: 'photo' | 'video' | 'animation' | 'document';
+  mediaFileId: string;
+  mediaFilename?: string;
+  receivedAtMs: number;
+}
+
+interface BossPmStudioStore {
+  posts: Record<string, BossPmStudioPost>;
+  pendingMediaByAdmin: Record<string, PendingMediaEntry>;
+}
+
+function loadStudioStore(): BossPmStudioStore {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(STUDIO_FILE)) {
+    return { posts: {}, pendingMediaByAdmin: {} };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(STUDIO_FILE, 'utf-8')) as Partial<BossPmStudioStore>;
+    return {
+      posts: parsed.posts && typeof parsed.posts === 'object' ? parsed.posts : {},
+      pendingMediaByAdmin:
+        parsed.pendingMediaByAdmin && typeof parsed.pendingMediaByAdmin === 'object'
+          ? parsed.pendingMediaByAdmin
+          : {},
+    };
+  } catch {
+    return { posts: {}, pendingMediaByAdmin: {} };
+  }
+}
+
+function saveStudioStore(store: BossPmStudioStore): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  // Keep latest 50 posts
+  const keys = Object.keys(store.posts);
+  if (keys.length > 50) {
+    for (const oldKey of keys.slice(0, keys.length - 50)) {
+      delete store.posts[oldKey];
+    }
+  }
+  fs.writeFileSync(STUDIO_FILE, JSON.stringify(store, null, 2), 'utf-8');
+}
+
+async function tgApi(
+  token: string,
+  method: string,
+  payload: Record<string, unknown>
+): Promise<{ ok: boolean; result?: Record<string, unknown>; description?: string }> {
+  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as { ok: boolean; result?: Record<string, unknown>; description?: string };
+  } catch {
+    return { ok: false, description: text };
+  }
+}
+
+async function tgSendPhotoUrlOrBytes(params: {
+  token: string;
+  chatId: string;
+  posterUrl?: string;
+  caption: string;
+  replyMarkup?: Record<string, unknown>;
+}): Promise<{ ok: boolean; messageId?: number; description?: string }> {
+  if (params.posterUrl && /^https?:\/\//i.test(params.posterUrl)) {
+    // Download image bytes cleanly first so Telegram never fails on slow third-party hosts
+    try {
+      const imgRes = await fetch(params.posterUrl, {
+        headers: { 'User-Agent': 'FlimfyBoxBot/1.0' },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (imgRes.ok) {
+        const arr = new Uint8Array(await imgRes.arrayBuffer());
+        if (arr.byteLength > 800) {
+          const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
+          const ext = contentType.includes('png') ? 'png' : 'jpg';
+          const form = new FormData();
+          form.append('chat_id', params.chatId);
+          form.append('caption', params.caption.slice(0, 1024));
+          if (params.replyMarkup) {
+            form.append('reply_markup', JSON.stringify(params.replyMarkup));
+          }
+          form.append('photo', new Blob([arr], { type: contentType }), `poster.${ext}`);
+          const upRes = await fetch(`https://api.telegram.org/bot${params.token}/sendPhoto`, {
+            method: 'POST',
+            body: form,
+            signal: AbortSignal.timeout(20000),
+          });
+          const upJson = (await upRes.json()) as {
+            ok?: boolean;
+            result?: { message_id?: number };
+            description?: string;
+          };
+          if (upJson.ok) {
+            return { ok: true, messageId: upJson.result?.message_id };
+          }
+        }
+      }
+    } catch {
+      // Fall through to URL or message fallback
+    }
+
+    const direct = await tgApi(params.token, 'sendPhoto', {
+      chat_id: params.chatId,
+      photo: params.posterUrl,
+      caption: params.caption.slice(0, 1024),
+      reply_markup: params.replyMarkup,
+    });
+    if (direct.ok) {
+      return { ok: true, messageId: Number(direct.result?.message_id || 0) || undefined };
+    }
+  }
+
+  const msgRes = await tgApi(params.token, 'sendMessage', {
+    chat_id: params.chatId,
+    text: params.caption.slice(0, 4096),
+    reply_markup: params.replyMarkup,
+  });
+  return {
+    ok: msgRes.ok,
+    messageId: Number(msgRes.result?.message_id || 0) || undefined,
+    description: msgRes.description,
+  };
+}
+
+function buildStudioKeyboard(postId: string, rewriteLabel: string, allowRewrite = true) {
+  const row1 = [
+    { text: '📢 Post to Channel', callback_data: `boss_post:channel:${postId}` },
+    { text: '💬 Post to Group', callback_data: `boss_post:group:${postId}` },
+  ];
+  const row2 = allowRewrite
+    ? [
+        { text: rewriteLabel, callback_data: `boss_post:rewrite:${postId}` },
+        { text: '❌ Cancel', callback_data: `boss_post:cancel:${postId}` },
+      ]
+    : [{ text: '❌ Cancel', callback_data: `boss_post:cancel:${postId}` }];
+  return { inline_keyboard: [row1, row2] };
+}
+
+function formatCleanRating(raw?: string): string {
+  if (!raw) return '';
+  const num = Number(raw);
+  if (Number.isFinite(num) && num > 0 && num <= 10) {
+    return `${num.toFixed(1)}/10`;
+  }
+  return raw;
+}
+
+function formatDbMovieCaption(movie: RichDbMovie, hypeCaption: string): string {
+  const header = `🎬 ${movie.title}${movie.year ? ` (${movie.year})` : ''}`;
+  const cleanRating = formatCleanRating(movie.rating);
+  const badges = [
+    cleanRating ? `⭐ ${cleanRating}` : '',
+    movie.genre || '',
+    movie.language || '',
+  ].filter(Boolean);
+  const lines = [header];
+  if (badges.length > 0) {
+    lines.push(badges.join(' · '));
+  }
+  if (hypeCaption) {
+    lines.push('', hypeCaption);
+  }
+  return lines.join('\n').slice(0, 1024);
+}
+
+function extractDbMovieTitle(text: string): string {
+  const quoted = text.match(/["'“”]([^"'“”]{2,80})["'“”]/);
+  if (quoted?.[1]) return quoted[1].trim();
+
+  const beforeClause = text.split(
+    /\b(?:ko\s+)?(?:db|database|flimfybox)\b|\bcheck\s+kar|\bhai\s+ya\s+nahi|\bavailable\s+hai/i
+  )[0];
+  const cleaned = (beforeClause || '')
+    .replace(/^(?:bhai|boss|yaar|please|pls|plz|zara|ek\s+bar|ek\s+baar|check\s+karo|dekhna|dekho)\s+/i, '')
+    .replace(/^[\s,:-?]+|[\s,:-?]+$/g, '')
+    .trim();
+  return cleaned || text.slice(0, 60).trim();
+}
+
+async function sendBossStudioPost(params: {
+  token: string;
+  chatId: string;
+  post: BossPmStudioPost;
+  captionOverride?: string;
+  replyMarkup?: Record<string, unknown>;
+}): Promise<{ ok: boolean; messageId?: number; description?: string }> {
+  const caption = params.captionOverride ?? params.post.caption;
+  const markup =
+    params.replyMarkup ??
+    (params.post.downloadUrl && params.post.downloadLabel
+      ? { inline_keyboard: [[{ text: params.post.downloadLabel, url: params.post.downloadUrl }]] }
+      : undefined);
+
+  if (params.post.kind === 'media' && params.post.mediaFileId) {
+    const methodMap = {
+      photo: { method: 'sendPhoto', field: 'photo' },
+      video: { method: 'sendVideo', field: 'video' },
+      animation: { method: 'sendAnimation', field: 'animation' },
+      document: { method: 'sendDocument', field: 'document' },
+    } as const;
+    const spec = methodMap[params.post.mediaType || 'photo'];
+    const res = await tgApi(params.token, spec.method, {
+      chat_id: params.chatId,
+      [spec.field]: params.post.mediaFileId,
+      caption: caption.slice(0, 1024),
+      ...(markup ? { reply_markup: markup } : {}),
+    });
+    return {
+      ok: res.ok,
+      messageId: Number(res.result?.message_id || 0) || undefined,
+      description: res.description,
+    };
+  }
+
+  if (params.post.kind === 'db_movie') {
+    return tgSendPhotoUrlOrBytes({
+      token: params.token,
+      chatId: params.chatId,
+      posterUrl: params.post.posterUrl,
+      caption,
+      replyMarkup: markup,
+    });
+  }
+
+  const res = await tgApi(params.token, 'sendMessage', {
+    chat_id: params.chatId,
+    text: caption.slice(0, 4096),
+    ...(markup ? { reply_markup: markup } : {}),
+  });
+  return {
+    ok: res.ok,
+    messageId: Number(res.result?.message_id || 0) || undefined,
+    description: res.description,
+  };
+}
+
+export interface TelegramMessagePayload {
+  message_id: number;
+  chat?: { id: number; type?: string };
+  from?: { id: number; is_bot?: boolean };
+  text?: string;
+  caption?: string;
+  photo?: Array<{ file_id: string }>;
+  video?: { file_id: string; file_name?: string };
+  animation?: { file_id: string; file_name?: string };
+  document?: { file_id: string; file_name?: string };
+}
+
+export async function handleBossPmTextMessage(params: {
+  token: string;
+  adminId: string;
+  chatId: string;
+  text: string;
+}): Promise<{ handled: boolean; kind: string; detail?: Record<string, unknown> }> {
+  const promptText = params.text.trim();
+  if (!promptText) return { handled: false, kind: 'empty' };
+
+  const store = loadStudioStore();
+  const state = loadWorkspace();
+
+  // /raw <text>
+  if (/^\/raw(\s+|$)/i.test(promptText)) {
+    const rawText = promptText.replace(/^\/raw\s*/i, '').trim();
+    if (!rawText) {
+      await tgApi(params.token, 'sendMessage', {
+        chat_id: params.chatId,
+        text: 'Usage: /raw <your exact post text>',
+      });
+      return { handled: true, kind: 'raw_help' };
+    }
+    const postId = crypto.randomBytes(5).toString('hex');
+    const post: BossPmStudioPost = {
+      postId,
+      kind: 'raw_text',
+      isRaw: true,
+      bossPrompt: rawText,
+      headline: rawText.slice(0, 60),
+      caption: rawText,
+    };
+    store.posts[postId] = post;
+    saveStudioStore(store);
+    await sendBossStudioPost({
+      token: params.token,
+      chatId: params.chatId,
+      post,
+      captionOverride: `📝 RAW PREVIEW:\n\n${rawText}`,
+      replyMarkup: buildStudioKeyboard(postId, '🔄 Rewrite', false),
+    });
+    return { handled: true, kind: 'raw_text', detail: { postId } };
+  }
+
+  // Ignore other slash commands handled elsewhere
+  if (promptText.startsWith('/')) {
+    return { handled: false, kind: 'command' };
+  }
+
+  // 1. Check if Admin sent/forwarded media within the last 3 minutes waiting for context text
+  const pending = store.pendingMediaByAdmin[params.adminId];
+  if (pending) {
+    delete store.pendingMediaByAdmin[params.adminId];
+    saveStudioStore(store);
+    if (Date.now() - pending.receivedAtMs <= PENDING_MEDIA_TTL_MS && pending.mediaFileId) {
+      const draft = await generateCreativeDraft({
+        topicTitle: promptText.slice(0, 80),
+        sourceLabel: `Boss ${pending.mediaType}`,
+        contextSummary: `Admin forwarded a ${pending.mediaType}${pending.mediaFilename ? ` (${pending.mediaFilename})` : ''} with context: ${promptText}. Never mention AI.`,
+        hypeStage: 'standard',
+        bossDirection: `Write a natural, punchy 1-2 line Hinglish Telegram caption for this ${pending.mediaType} based strictly on the admin context. Never mention AI.`,
+        brandName: state.brandName,
+        channelHandle: state.channelHandle,
+      });
+
+      const postId = crypto.randomBytes(5).toString('hex');
+      const post: BossPmStudioPost = {
+        postId,
+        kind: 'media',
+        isRaw: false,
+        bossPrompt: promptText,
+        headline: draft.headline,
+        caption: draft.caption,
+        mediaType: pending.mediaType,
+        mediaFileId: pending.mediaFileId,
+        mediaFilename: pending.mediaFilename,
+      };
+      store.posts[postId] = post;
+      saveStudioStore(store);
+
+      const sent = await sendBossStudioPost({
+        token: params.token,
+        chatId: params.chatId,
+        post,
+        captionOverride: post.caption,
+        replyMarkup: buildStudioKeyboard(postId, '🔄 Rewrite Funnier', true),
+      });
+      return { handled: true, kind: 'media_followup', detail: { postId, sent } };
+    }
+  }
+
+  // 2. Natural Hinglish DB Check + Movie Post
+  if (DB_CHECK_INTENT_RE.test(promptText)) {
+    const titleQuery = extractDbMovieTitle(promptText);
+    const movie = await lookupRichMovieInFlimfyBoxDb(titleQuery);
+    if (!movie) {
+      await tgApi(params.token, 'sendMessage', {
+        chat_id: params.chatId,
+        text: `Boss, '${titleQuery}' abhi FlimfyBox DB mein nahi mili.`,
+      });
+      return { handled: true, kind: 'db_not_found', detail: { titleQuery } };
+    }
+
+    const metaContext = [
+      `Title: ${movie.title}`,
+      movie.year ? `Year: ${movie.year}` : '',
+      movie.rating ? `Rating: ${movie.rating}` : '',
+      movie.genre ? `Genre: ${movie.genre}` : '',
+      movie.language ? `Language: ${movie.language}` : '',
+      movie.overview ? `Plot: ${movie.overview}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
+    const draft = await generateCreativeDraft({
+      topicTitle: movie.title,
+      sourceLabel: 'FlimfyBox DB',
+      contextSummary: metaContext,
+      hypeStage: 'post_release',
+      bossDirection:
+        'Write an ultra-short punchy human Hinglish hype caption (1-2 lines, max 20 words, max 1 emoji) so fans immediately click the download button below. Never mention AI or put URLs.',
+      brandName: state.brandName,
+      channelHandle: state.channelHandle,
+    });
+
+    const fullCaption = formatDbMovieCaption(movie, draft.caption);
+    const postId = crypto.randomBytes(5).toString('hex');
+    const post: BossPmStudioPost = {
+      postId,
+      kind: 'db_movie',
+      isRaw: false,
+      bossPrompt: promptText,
+      headline: movie.title,
+      caption: fullCaption,
+      posterUrl: movie.posterUrl,
+      downloadLabel: '📤 Click Here To Download 📤',
+      downloadUrl: movie.watchUrl,
+      movie,
+    };
+    store.posts[postId] = post;
+    saveStudioStore(store);
+
+    const previewCaption = `${fullCaption}\n\nButton attached on post:\n[${post.downloadLabel}]`;
+    const sent = await sendBossStudioPost({
+      token: params.token,
+      chatId: params.chatId,
+      post,
+      captionOverride: previewCaption,
+      replyMarkup: buildStudioKeyboard(postId, '🔄 Rewrite', true),
+    });
+
+    return {
+      handled: true,
+      kind: 'db_movie_found',
+      detail: {
+        postId,
+        movie: {
+          id: movie.id,
+          title: movie.title,
+          year: movie.year,
+          rating: movie.rating,
+          posterUrl: movie.posterUrl,
+          watchUrl: movie.watchUrl,
+        },
+        caption: fullCaption,
+        sent,
+      },
+    };
+  }
+
+  // 3. General Free-form Boss PM Idea
+  const draft = await generateCreativeDraft({
+    topicTitle: promptText.slice(0, 80),
+    sourceLabel: 'Boss PM Idea',
+    contextSummary: promptText,
+    hypeStage: 'standard',
+    bossDirection: 'Write a natural 1-2 line Hinglish Telegram post based on this Boss idea. Never mention AI.',
+    brandName: state.brandName,
+    channelHandle: state.channelHandle,
+  });
+
+  const postId = crypto.randomBytes(5).toString('hex');
+  const post: BossPmStudioPost = {
+    postId,
+    kind: 'text_post',
+    isRaw: false,
+    bossPrompt: promptText,
+    headline: draft.headline,
+    caption: `${draft.headline}\n\n${draft.caption}`,
+  };
+  store.posts[postId] = post;
+  saveStudioStore(store);
+
+  const sent = await sendBossStudioPost({
+    token: params.token,
+    chatId: params.chatId,
+    post,
+    captionOverride: post.caption,
+    replyMarkup: buildStudioKeyboard(postId, '🔄 Rewrite Funnier', true),
+  });
+  return { handled: true, kind: 'text_post', detail: { postId, sent } };
+}
+
+export async function handleIncomingBossPmMessage(params: {
+  token: string;
+  adminId: string;
+  msg: TelegramMessagePayload;
+}): Promise<void> {
+  const { token, adminId, msg } = params;
+  if (!msg.chat || msg.chat.type !== 'private') return;
+  if (String(msg.from?.id || '') !== adminId) return;
+  const chatId = String(msg.chat.id);
+
+  // Detect attached/forwarded media
+  let mediaType: 'photo' | 'video' | 'animation' | 'document' | null = null;
+  let mediaFileId = '';
+  let mediaFilename = '';
+
+  if (msg.photo && msg.photo.length > 0) {
+    mediaType = 'photo';
+    mediaFileId = msg.photo[msg.photo.length - 1].file_id;
+  } else if (msg.video?.file_id) {
+    mediaType = 'video';
+    mediaFileId = msg.video.file_id;
+    mediaFilename = msg.video.file_name || '';
+  } else if (msg.animation?.file_id) {
+    mediaType = 'animation';
+    mediaFileId = msg.animation.file_id;
+    mediaFilename = msg.animation.file_name || '';
+  } else if (msg.document?.file_id) {
+    mediaType = 'document';
+    mediaFileId = msg.document.file_id;
+    mediaFilename = msg.document.file_name || '';
+  }
+
+  if (mediaType && mediaFileId) {
+    const rawCaption = (msg.caption || '').trim();
+    const store = loadStudioStore();
+
+    // /raw media
+    if (/^\/raw(\s+|$)/i.test(rawCaption)) {
+      const exactCaption = rawCaption.replace(/^\/raw\s*/i, '').trim();
+      const postId = crypto.randomBytes(5).toString('hex');
+      const post: BossPmStudioPost = {
+        postId,
+        kind: 'media',
+        isRaw: true,
+        bossPrompt: exactCaption,
+        headline: exactCaption.slice(0, 60) || 'Raw Media',
+        caption: exactCaption,
+        mediaType,
+        mediaFileId,
+        mediaFilename,
+      };
+      store.posts[postId] = post;
+      saveStudioStore(store);
+      await sendBossStudioPost({
+        token,
+        chatId,
+        post,
+        captionOverride: exactCaption || '📝 RAW MEDIA PREVIEW',
+        replyMarkup: buildStudioKeyboard(postId, '🔄 Rewrite', false),
+      });
+      return;
+    }
+
+    // No caption -> hold file_id for 3 minutes waiting for follow-up context text
+    if (!rawCaption) {
+      store.pendingMediaByAdmin[adminId] = {
+        mediaType,
+        mediaFileId,
+        mediaFilename,
+        receivedAtMs: Date.now(),
+      };
+      saveStudioStore(store);
+      await tgApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: `🎬 ${mediaType.toUpperCase()} save kar liya Boss!\n3 min ke andar context likh ke bhej do (e.g. kis movie/scene ka hai), main mast Hinglish caption + buttons bana dunga.`,
+      });
+      return;
+    }
+
+    // Media WITH caption -> generate Hinglish caption right away
+    const state = loadWorkspace();
+    const draft = await generateCreativeDraft({
+      topicTitle: rawCaption.slice(0, 80),
+      sourceLabel: `Boss ${mediaType}`,
+      contextSummary: `Admin sent a ${mediaType}${mediaFilename ? ` (${mediaFilename})` : ''} with context: ${rawCaption}. Never mention AI.`,
+      hypeStage: 'standard',
+      bossDirection: `Write a natural, punchy 1-2 line Hinglish Telegram caption for this ${mediaType}. Never mention AI.`,
+      brandName: state.brandName,
+      channelHandle: state.channelHandle,
+    });
+    const postId = crypto.randomBytes(5).toString('hex');
+    const post: BossPmStudioPost = {
+      postId,
+      kind: 'media',
+      isRaw: false,
+      bossPrompt: rawCaption,
+      headline: draft.headline,
+      caption: draft.caption,
+      mediaType,
+      mediaFileId,
+      mediaFilename,
+    };
+    store.posts[postId] = post;
+    saveStudioStore(store);
+    await sendBossStudioPost({
+      token,
+      chatId,
+      post,
+      captionOverride: post.caption,
+      replyMarkup: buildStudioKeyboard(postId, '🔄 Rewrite Funnier', true),
+    });
+    return;
+  }
+
+  if (msg.text) {
+    await handleBossPmTextMessage({ token, adminId, chatId, text: msg.text });
+  }
+}
+
+export async function handleBossPmStudioCallback(params: {
+  token: string;
+  adminId: string;
+  callbackQueryId: string;
+  data: string;
+  chatId?: number;
+  messageId?: number;
+}): Promise<boolean> {
+  const parts = params.data.split(':');
+  if (parts.length !== 3 || parts[0] !== 'boss_post') return false;
+  const [, action, postId] = parts;
+
+  const store = loadStudioStore();
+  const post = store.posts[postId];
+
+  const finishPreview = async (note: string) => {
+    if (!params.chatId || !params.messageId) return;
+    const r = await tgApi(params.token, 'editMessageCaption', {
+      chat_id: params.chatId,
+      message_id: params.messageId,
+      caption: note,
+    });
+    if (!r.ok) {
+      await tgApi(params.token, 'editMessageText', {
+        chat_id: params.chatId,
+        message_id: params.messageId,
+        text: note,
+      });
+    }
+  };
+
+  if (!post) {
+    await tgApi(params.token, 'answerCallbackQuery', {
+      callback_query_id: params.callbackQueryId,
+      text: 'Draft expired or already posted.',
+    });
+    return true;
+  }
+
+  if (action === 'cancel') {
+    delete store.posts[postId];
+    saveStudioStore(store);
+    await tgApi(params.token, 'answerCallbackQuery', {
+      callback_query_id: params.callbackQueryId,
+      text: 'Cancelled.',
+    });
+    await finishPreview('❌ Cancelled. Agla idea bhejo jab ready ho, Boss!');
+    return true;
+  }
+
+  if (action === 'channel' || action === 'group') {
+    const targetChatId =
+      action === 'channel'
+        ? process.env.TELEGRAM_CHANNEL_ID?.trim()
+        : process.env.TELEGRAM_GROUP_ID?.trim();
+    if (!targetChatId) {
+      await tgApi(params.token, 'answerCallbackQuery', {
+        callback_query_id: params.callbackQueryId,
+        text: `Set TELEGRAM_${action.toUpperCase()}_ID in Secrets first.`,
+      });
+      return true;
+    }
+
+    await tgApi(params.token, 'answerCallbackQuery', {
+      callback_query_id: params.callbackQueryId,
+      text: `Posting to ${action === 'channel' ? 'Channel' : 'Group'}...`,
+    });
+
+    const sent = await sendBossStudioPost({
+      token: params.token,
+      chatId: targetChatId,
+      post,
+    });
+
+    if (!sent.ok) {
+      await finishPreview(`❌ Publish failed: ${(sent.description || 'Telegram error').slice(0, 180)}`);
+      return true;
+    }
+
+    delete store.posts[postId];
+    saveStudioStore(store);
+
+    let bridgeNote = '';
+    if (action === 'channel') {
+      try {
+        const state = loadWorkspace();
+        state.memory7d = recordMemory7d(state.memory7d, {
+          kind: post.kind === 'db_movie' ? 'movie_rec' : 'news',
+          topic: post.headline || post.bossPrompt.slice(0, 80),
+        });
+        const br = await maybeSendGroupBridgeTeaser({
+          state,
+          headline: post.headline || post.bossPrompt.slice(0, 68),
+          kicker: 'FLIMFYBOX DROP',
+          hasPoll: false,
+          isHype: true,
+          channelMessageId: sent.messageId,
+        });
+        saveWorkspace(state);
+        if (br.sent) bridgeNote = `\nGroup teaser sent (${br.buttonLabel}).`;
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    await finishPreview(
+      `✅ Posted live to ${action === 'channel' ? 'Channel' : 'Group'}!${bridgeNote}`
+    );
+    return true;
+  }
+
+  if (action === 'rewrite') {
+    await tgApi(params.token, 'answerCallbackQuery', {
+      callback_query_id: params.callbackQueryId,
+      text: 'Rewriting fresher Hinglish caption...',
+    });
+
+    const state = loadWorkspace();
+    const fresh = await generateCreativeDraft({
+      topicTitle: post.headline || post.bossPrompt.slice(0, 80),
+      sourceLabel: post.kind === 'db_movie' ? 'FlimfyBox DB' : 'Boss Media',
+      contextSummary: `Previous caption: "${post.caption}". Context: ${post.bossPrompt}`,
+      hypeStage: 'standard',
+      bossDirection:
+        'Rewrite much punchier & funnier in 1-2 ultra-short simple Hinglish lines (max 20 words, max 1 emoji). Never mention AI.',
+      brandName: state.brandName,
+      channelHandle: state.channelHandle,
+    });
+
+    if (post.kind === 'db_movie' && post.movie) {
+      post.caption = formatDbMovieCaption(post.movie, fresh.caption);
+    } else {
+      post.caption = fresh.caption;
+    }
+    store.posts[postId] = post;
+    saveStudioStore(store);
+
+    const previewCaption =
+      post.kind === 'db_movie' && post.downloadLabel
+        ? `${post.caption}\n\nButton attached on post:\n[${post.downloadLabel}]`
+        : post.caption;
+
+    await sendBossStudioPost({
+      token: params.token,
+      chatId: String(params.chatId || params.adminId),
+      post,
+      captionOverride: previewCaption,
+      replyMarkup: buildStudioKeyboard(
+        postId,
+        post.kind === 'db_movie' ? '🔄 Rewrite' : '🔄 Rewrite Funnier',
+        true
+      ),
+    });
+    return true;
+  }
+
+  return false;
+}

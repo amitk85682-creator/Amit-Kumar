@@ -1,0 +1,637 @@
+import { GoogleGenAI, Type } from '@google/genai';
+import type { DostConfig, DostDownloadButton, PosterTheme, ScoutSignal } from '../src/types.ts';
+import {
+  buildDownloadButtonsForReply,
+  buildMovieDostGrounding,
+  humanizeTelegramReply,
+  isRawMovieSearchQuery,
+} from './dostGrounding.ts';
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured in server environment secrets.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+const GEMINI_FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-4-hydrogen'] as const;
+
+async function generateGeminiWithFallback(params: {
+  contents: string;
+  config: Record<string, unknown>;
+}): Promise<{ text: string; modelUsed: string }> {
+  const ai = getGeminiClient();
+  let lastError: unknown = null;
+  for (const model of GEMINI_FALLBACK_MODELS) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: params.contents,
+        config: params.config,
+      });
+      const text = (response.text ?? '').trim();
+      if (text) {
+        return { text, modelUsed: model };
+      }
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      // Try next fallback model on transient 503/429/404/overloaded errors
+      if (/503|429|404|UNAVAILABLE|RESOURCE_EXHAUSTED|NOT_FOUND|high demand/i.test(msg)) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('All Gemini fallback models failed.');
+}
+
+const CREATIVE_SYSTEM_PROMPT = `You are the real Indian admin running the FlimfyBox Telegram movie channel on your phone.
+Your audience scrolls FAST on Telegram and hates reading long paragraphs. Many prefer super simple, easy Hinglish.
+
+STRICT CAPTION RULES (ZERO AI SLOP):
+- Write ONLY 1 to 2 ultra-short lines (HARD CAP: 12 to 22 words total).
+- Use dead-simple everyday Hinglish anyone can read in 2 seconds.
+- STRICTLY FORBIDDEN:
+  * NO essays, NO 3+ line paragraphs
+  * NO cheesy AI intros like "Bhai log,", "Dosto,", "Marvel fans ke liye...", "asli festival", "goosebumps pakke hain", "next level", "buzz chhayi hui hai"
+  * NO em-dashes (—), NO markdown (*bold*, **bold**, bullets), NO forced "Tumhari wild theory kya hai?" questions
+  * Max 1 emoji in the whole caption (or 0)
+- GOOD CAPTION EXAMPLES:
+  * "Avengers Doomsday ka special look aa gaya 🔥\\nRDJ as Doom ekdum khatarnaak lag raha hai."
+  * "18 Dec ko theatre mein release ho rahi hai.\\nAdvance booking jaldi shuru hone wali hai."
+  * "Naya trailer drop ho gaya hai, action ekdum solid lag raha hai."
+
+STRICT REAL HUMAN POLL RULES (KILL AI POLLS):
+- Poll question MUST be super short & blunt (3 to 8 simple words), like a real Telegram admin asking quick opinion:
+  * Good: "Theatre jaoge ya OTT?", "Trailer kaisa laga?", "Hit hogi ya flop?", "First day dekhoge?", "RDJ as Doom kaisa laga?"
+  * Bad: "Avengers: Doomsday mein sabse zyada kis cheez ka wait hai?"
+- Poll options MUST be ONLY 2 or 3 ultra-short plain-text choices (1 to 4 simple words each):
+  * Good: ["First day theatre", "OTT pe dekhunga", "Skip"] or ["Bawaal tha", "Average hai", "Nahi dekha"] or ["Blockbuster", "Average", "Flop"]
+  * STRICTLY FORBIDDEN: Putting emojis on poll options (ZERO emojis in poll options!), NO 4-option generic AI lists like "Russo Brothers ka magic 🎬" or "Bas theatre wala shor 🍿".
+
+When the source is another public Telegram channel, NEVER copy-paste their post or mention their handle — just rewrite the core news cleanly in 1-2 short original lines.`;
+
+function humanizeChannelCaption(raw: string): string {
+  let text = String(raw || '').trim().replace(/^["'“”]+|["'“”]+$/g, '').trim();
+  if (!text) return '';
+
+  text = text
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .replace(/\*(.*?)\*/g, '$1')
+    .replace(/__(.*?)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#+\s*/gm, '')
+    .replace(/^\s*[-•*]\s+/gm, '')
+    .replace(/\s*[—–]\s*/g, ', ')
+    .replace(/^(?:bhai\s+log|dosto|friends|guys|hello\s+friends|hey\s+guys)\s*[,!:-]\s*/i, '');
+
+  const lines = text
+    .split(/\n+/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .slice(0, 2);
+  text = lines.join('\n');
+
+  // Max 1 emoji total
+  const emojiRe = /\p{Extended_Pictographic}/gu;
+  let emojiCount = 0;
+  text = text.replace(emojiRe, (m) => {
+    emojiCount += 1;
+    return emojiCount <= 1 ? m : '';
+  });
+
+  text = text.replace(/[ \t]{2,}/g, ' ').replace(/\s+([,!?])/g, '$1').trim();
+
+  // Hard cap at 24 words so Telegram users can read it in 2 seconds
+  const words = text.split(/\s+/);
+  if (words.length > 24) {
+    const sliced = words.slice(0, 22).join(' ');
+    const lastStop = Math.max(sliced.lastIndexOf('.'), sliced.lastIndexOf('!'), sliced.lastIndexOf('?'));
+    text = lastStop >= 35 ? sliced.slice(0, lastStop + 1).trim() : sliced.replace(/[,;:\s]+$/, '').trim();
+  }
+
+  return text;
+}
+
+export function humanizePollQuestion(raw: string): string {
+  let q = String(raw || '').trim().replace(/^["'“”]+|["'“”]+$/g, '');
+  q = q
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .replace(/\*(.*?)\*/g, '$1')
+    .replace(/\s*[—–]\s*/g, ', ')
+    .replace(/\p{Extended_Pictographic}/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (q.length > 68) {
+    q = `${q.slice(0, 64).trim().replace(/[?,;:\s]+$/, '')}?`;
+  }
+  return q;
+}
+
+export function humanizePollOptions(rawOptions: unknown): string[] {
+  if (!Array.isArray(rawOptions)) return [];
+  const cleaned = rawOptions
+    .map((o) =>
+      String(o || '')
+        .replace(/\p{Extended_Pictographic}/gu, '')
+        .replace(/[*_`~]/g, '')
+        .replace(/\s*[—–]\s*/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 28)
+    )
+    .filter((o) => o.length >= 2);
+  // Real human Telegram polls are crisp 2-3 options max (never bloated 4-option AI templates)
+  return [...new Set(cleaned)].slice(0, 3);
+}
+
+const GROQ_MODEL_CANDIDATES = [
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-20b',
+  'llama-3.3-70b-versatile',
+];
+
+function cleanGroqOutput(raw: string): string {
+  return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+async function tryGroqChat(
+  systemPrompt: string,
+  userPrompt: string,
+  jsonMode: boolean
+): Promise<{ text: string; model: string } | null> {
+  const groqKey = (process.env.GROQ_API_KEY || '').trim().replace(/^['"]|['"]$/g, '');
+  if (!groqKey) return null;
+
+  const customModel = process.env.GROQ_MODEL?.trim();
+  const models = Array.from(new Set([customModel, ...GROQ_MODEL_CANDIDATES].filter(Boolean))) as string[];
+
+  for (const model of models) {
+    try {
+      const body: Record<string, unknown> = {
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.75,
+        max_tokens: jsonMode ? 900 : 320,
+      };
+      if (model.startsWith('openai/gpt-oss')) {
+        body.reasoning_effort = 'low';
+      }
+      if (jsonMode) {
+        body.response_format = { type: 'json_object' };
+      }
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${groqKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(18000),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        model?: string;
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const cleaned = cleanGroqOutput(data.choices?.[0]?.message?.content || '');
+      if (cleaned) {
+        return { text: cleaned, model: data.model || model };
+      }
+    } catch {
+      // Try next Groq model before falling back to Gemini
+    }
+  }
+  return null;
+}
+
+export async function callFreeTierJsonLlm(
+  systemPrompt: string,
+  userPrompt: string
+): Promise<{ parsed: Record<string, unknown>; engineUsed: string }> {
+  const groq = await tryGroqChat(systemPrompt, userPrompt, true);
+  if (groq) {
+    try {
+      const parsed = JSON.parse(groq.text) as Record<string, unknown>;
+      return { parsed, engineUsed: `Groq (${groq.model})` };
+    } catch {
+      const jsonMatch = groq.text.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+          return { parsed, engineUsed: `Groq (${groq.model})` };
+        } catch {
+          // Fall through cleanly to Gemini
+        }
+      }
+    }
+  }
+
+  const { text } = await generateGeminiWithFallback({
+    contents: userPrompt,
+    config: {
+      systemInstruction: systemPrompt,
+      responseMimeType: 'application/json',
+    },
+  });
+  try {
+    const parsed = JSON.parse(text || '{}') as Record<string, unknown>;
+    return { parsed, engineUsed: 'Gemini Free Tier' };
+  } catch {
+    const jsonMatch = (text || '').match(/\{[\s\S]*\}/);
+    const parsed = jsonMatch ? (JSON.parse(jsonMatch[0]) as Record<string, unknown>) : {};
+    return { parsed, engineUsed: 'Gemini Free Tier' };
+  }
+}
+
+export interface GeneratedDraftPayload {
+  kicker: string;
+  headline: string;
+  subline: string;
+  caption: string;
+  pollQuestion: string;
+  pollOptions: string[];
+  posterTheme: PosterTheme;
+  backdropPreset: 'diwali' | 'blockbuster' | 'premiere' | 'thriller';
+  engineUsed: string;
+}
+
+function inferBackdropPreset(theme: PosterTheme, text: string): 'diwali' | 'blockbuster' | 'premiere' | 'thriller' {
+  const lower = text.toLowerCase();
+  if (theme === 'festival' || /diwali|holi|eid|festiv|christmas|new year/.test(lower)) return 'diwali';
+  if (theme === 'ott' || /netflix|prime|hotstar|thriller|web series|crime|anime/.test(lower)) return 'thriller';
+  if (theme === 'premiere' || /bollywood|box office|friday|theatre|premiere/.test(lower)) return 'premiere';
+  return 'blockbuster';
+}
+
+export async function generateCreativeDraft(params: {
+  topicTitle: string;
+  sourceLabel: string;
+  contextSummary: string;
+  hypeStage: 'pre_hype' | 'post_release' | 'festival' | 'standard';
+  bossDirection?: string;
+  brandName: string;
+  channelHandle: string;
+}): Promise<GeneratedDraftPayload> {
+  const stageInstruction = {
+    pre_hype: 'HYPE: 1-2 ultra-short lines about the upcoming drop + blunt 2-3 option poll (e.g. Theatre jaoge ya OTT?).',
+    post_release: 'FRESH DROP: 1-2 ultra-short lines on what just dropped + blunt 2-3 option poll (e.g. Kaisa laga?).',
+    festival: 'FESTIVAL: 1-2 warm simple lines wishing everyone + quick 2-3 option movie mood poll.',
+    standard: 'QUICK UPDATE: 1-2 crisp simple Hinglish lines (max 20 words) + blunt 2-3 option human poll.',
+  }[params.hypeStage];
+
+  const prompt = [
+    `Brand: ${params.brandName} (${params.channelHandle})`,
+    `Source: ${params.sourceLabel}`,
+    `Topic: ${params.topicTitle}`,
+    `Context: ${params.contextSummary}`,
+    `Stage: ${stageInstruction}`,
+    params.bossDirection ? `Boss Note: ${params.bossDirection}` : '',
+    'Return strict JSON with keys:',
+    '- kicker: 1-2 words (e.g. TRAILER DROP, NEW UPDATE, OTT DROP)',
+    '- headline: 3-6 punchy words for poster (no fluff)',
+    '- subline: short 4-7 word poster footer',
+    '- caption: ULTRA-SHORT 1-2 lines MAX (12-22 words total, simple easy Hinglish, NO "Bhai log", NO essay, max 1 emoji)',
+    '- pollQuestion: short blunt 3-8 word Hinglish question (no emoji)',
+    '- pollOptions: array of ONLY 2 or 3 ultra-short plain-text options (1-4 words each, ZERO emojis)',
+    '- posterTheme: "hype" | "festival" | "premiere" | "ott"',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const finalizeDraft = (
+    parsed: Partial<GeneratedDraftPayload>,
+    engineUsed: string
+  ): GeneratedDraftPayload => {
+    const theme = (['hype', 'festival', 'premiere', 'ott'].includes(String(parsed.posterTheme))
+      ? parsed.posterTheme
+      : 'hype') as PosterTheme;
+    return {
+      kicker: String(parsed.kicker || 'NEW UPDATE').replace(/\p{Extended_Pictographic}/gu, '').trim().slice(0, 24),
+      headline: String(parsed.headline || params.topicTitle).replace(/\s*[—–]\s*/g, ' ').trim().slice(0, 56),
+      subline: String(parsed.subline || `Join ${params.channelHandle}`).trim().slice(0, 64),
+      caption: humanizeChannelCaption(String(parsed.caption || '')),
+      pollQuestion: humanizePollQuestion(String(parsed.pollQuestion || '')),
+      pollOptions: humanizePollOptions(parsed.pollOptions),
+      posterTheme: theme,
+      backdropPreset: inferBackdropPreset(theme, `${params.topicTitle} ${parsed.headline || ''}`),
+      engineUsed,
+    };
+  };
+
+  // 1. Primary Free Tier: Groq Free Tier when configured
+  const groqResult = await tryGroqChat(CREATIVE_SYSTEM_PROMPT, prompt, true);
+  if (groqResult) {
+    try {
+      const parsed = JSON.parse(groqResult.text) as Partial<GeneratedDraftPayload>;
+      return finalizeDraft(parsed, `Groq (${groqResult.model})`);
+    } catch {
+      // Fall through cleanly to Gemini
+    }
+  }
+
+  // 2. Fallback / Built-in Server Engine: Gemini Free Tier with automatic model fallback
+  const { text: raw } = await generateGeminiWithFallback({
+    contents: prompt,
+    config: {
+      systemInstruction: CREATIVE_SYSTEM_PROMPT,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          kicker: { type: Type.STRING, description: '1-2 word label like TRAILER DROP or NEW UPDATE' },
+          headline: { type: Type.STRING, description: 'Punchy 3-6 word poster headline' },
+          subline: { type: Type.STRING, description: 'Short 4-7 word poster footer' },
+          caption: { type: Type.STRING, description: 'Ultra-short 1-2 line simple Hinglish Telegram caption (12-22 words max, zero essay)' },
+          pollQuestion: { type: Type.STRING, description: 'Blunt 3-8 word everyday Hinglish poll question (no emojis)' },
+          pollOptions: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: '2 or 3 ultra-short plain-text options (1-4 words each, ZERO emojis)',
+          },
+          posterTheme: {
+            type: Type.STRING,
+            description: 'One of: hype, festival, premiere, ott',
+          },
+        },
+        required: ['kicker', 'headline', 'subline', 'caption', 'pollQuestion', 'pollOptions', 'posterTheme'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse(raw || '{}') as Partial<GeneratedDraftPayload>;
+  return finalizeDraft(parsed, 'Gemini Free Tier');
+}
+
+export async function generateDailyBossBrief(params: {
+  signals: ScoutSignal[];
+  pendingCount: number;
+  publishedCount: number;
+  mode: string;
+  brandName: string;
+}): Promise<{ content: string; engineUsed: string }> {
+  const signalList = params.signals
+    .slice(0, 8)
+    .map((s) => `- [${s.category.toUpperCase()} | ${s.hypeStage}] ${s.title} (${s.source})`)
+    .join('\n');
+
+  const prompt = `Write a sharp, practical Morning Boss Brief for the founder of ${params.brandName} in natural Hinglish.
+Current Mode: ${params.mode === 'autopilot' ? 'Full Autopilot' : '1-Tap Boss Approval'}
+Pending drafts waiting for approval: ${params.pendingCount}
+Published posts so far: ${params.publishedCount}
+Live Scouted Signals:
+${signalList || '- Weekend Watchlist & Trending Bollywood/Hollywood buzz'}
+
+Structure into 4 crisp short sections (plain text, clean dashes, no heavy markdown):
+1. Aaj Ka Sabse Bada Hype
+2. Recommended 3-Post Plan (with IST timings)
+3. Competitor / Channel Buzz Watch
+4. Group Engagement Idea (for Community Movie-Dost)
+Keep total length under 180 words so Boss can read it in 20 seconds on Telegram PM.`;
+
+  const sys = 'You are the Chief Editor of FlimfyBox giving a concise, smart daily briefing to the Boss in natural Hinglish.';
+
+  const groqResult = await tryGroqChat(sys, prompt, false);
+  if (groqResult) {
+    return { content: groqResult.text.trim(), engineUsed: `Groq (${groqResult.model})` };
+  }
+
+  const { text } = await generateGeminiWithFallback({
+    contents: prompt,
+    config: { systemInstruction: sys },
+  });
+  return {
+    content: text.trim(),
+    engineUsed: 'Gemini Free Tier',
+  };
+}
+
+const SPAM_REGEXES = [
+  /(https?:\/\/)?(t\.me|telegram\.me)\/\+[A-Za-z0-9_-]+/i,
+  /\b(crypto|betting|aviator|teen patti|earn daily|100% profit|dm for paid|guaranteed return|free usdt)\b/i,
+  /(bit\.ly|tinyurl\.com|cutt\.ly)\/\S+/i,
+];
+
+const CINEMA_KEYWORDS = [
+  'movie', 'film', 'trailer', 'teaser', 'ott', 'netflix', 'prime', 'hotstar',
+  'bollywood', 'hollywood', 'marvel', 'avengers', 'doomsday', 'anime', 'review',
+  'recommend', 'suggest', 'batao', 'dekhna', 'kaisi', 'flimfy', 'climax', 'spoiler',
+  'diwali', 'holi', 'eid', 'theatre', 'imax', 'series', 'season', 'actor', 'box office',
+];
+
+export function checkSpamMessage(text: string): { isSpam: boolean; reason?: string } {
+  for (const regex of SPAM_REGEXES) {
+    if (regex.test(text)) {
+      return {
+        isSpam: true,
+        reason: 'Blocked locally via regex spam filter (0 AI tokens used).',
+      };
+    }
+  }
+  return { isSpam: false };
+}
+
+export async function generateMovieDostReply(params: {
+  authorName: string;
+  message: string;
+  history: Array<{ authorName: string; text: string; sender: string }>;
+  config: DostConfig;
+  signals?: ScoutSignal[];
+  recentMovieRecs7d?: string[];
+  brandName?: string;
+  forceReply?: boolean;
+}): Promise<{
+  action: 'spam_deleted' | 'skipped_to_save_quota' | 'replied';
+  reply?: string;
+  downloadButtons?: DostDownloadButton[];
+  missingTitle?: string;
+  reason: string;
+  engineUsed?: string;
+}> {
+  if (params.config.spamFilterEnabled) {
+    const spamCheck = checkSpamMessage(params.message);
+    if (spamCheck.isSpam) {
+      return {
+        action: 'spam_deleted',
+        reason: spamCheck.reason || 'Spam link auto-deleted locally (0 AI calls).',
+      };
+    }
+  }
+
+  const lower = params.message.toLowerCase();
+  const mentionsBot =
+    lower.includes('@flimfy') ||
+    lower.includes('flimfy') ||
+    lower.includes('dost') ||
+    lower.includes('bhai');
+
+  // Guard: Do NOT clash with the main FlimfyBox search bot on raw 1-2 word movie search queries (e.g. "Pushpa 2", "Maharaja")
+  if (!params.forceReply && isRawMovieSearchQuery(params.message, { isMentioned: mentionsBot })) {
+    return {
+      action: 'skipped_to_save_quota',
+      reason: 'Skipped raw 1-2 word movie search query so main FlimfyBox search bot handles it (no clash, 0 AI calls).',
+    };
+  }
+
+  const hasCinemaTopic = CINEMA_KEYWORDS.some((kw) => lower.includes(kw));
+
+  if (!params.forceReply && !mentionsBot && !hasCinemaTopic) {
+    return {
+      action: 'skipped_to_save_quota',
+      reason: 'Ignored non-cinema small talk to preserve free-tier quota (0 AI calls).',
+    };
+  }
+
+  // 1. Live Grounding: Real IST clock + Scout cache + on-demand Google News RSS + TMDB + read-only FlimfyBox standard catalog
+  const grounding = await buildMovieDostGrounding({
+    message: params.message,
+    signals: params.signals || [],
+    recentMovieRecs7d: params.recentMovieRecs7d,
+  });
+  const brand = params.brandName?.trim() || 'FlimfyBox';
+
+  const vibeDesc = {
+    chill: 'Relaxed Indian movie-buff dost texting casually on phone.',
+    mass: 'High-energy single-screen cinema fan ("full paisa vasool", "banger scene hai").',
+    sarcastic: 'Dry, funny movie-buff friend who lightly roasts overhyped films.',
+  }[params.config.banterStyle];
+
+  const factsBlock =
+    grounding.facts.length > 0
+      ? grounding.facts
+          .map((f) => `- [${f.publishedAt} | ${f.source}] ${f.title}`)
+          .join('\n')
+      : '(No matching live headline found in Scout cache or Google News RSS for this exact query.)';
+
+  const catalogBlock =
+    grounding.catalogMatches.length > 0
+      ? grounding.catalogMatches
+          .map(
+            (c) =>
+              `- [ID:${c.id || 'N/A'}] ${c.title}${c.year ? ` (${c.year})` : ''}${c.language ? ` [${c.language}]` : ''}${c.genre ? ` - ${c.genre}` : ''}`
+          )
+          .join('\n')
+      : grounding.specificTitleMissingInCatalog
+        ? '(EXACT TITLE NOT FOUND in FlimfyBox standard database right now! Tell the user casually: "bhai ye abhi FlimfyBox pe nahi hai, main boss ko note kara deta hoon" and do NOT invent any download link.)'
+        : grounding.catalogConfigured
+          ? '(No matching standard title found in FlimfyBox DB for this query.)'
+          : '(Catalog DB not connected yet; still recommend a great title and tell them to check FlimfyBox / FlimfyBox Mini App.)';
+
+  const sys = `You are a real 24-year-old Indian cinema fan hanging out inside the ${brand} Telegram movie group.
+TODAY'S REAL LIVE DATE & TIME: ${grounding.istNowLabel} (ISO date: ${grounding.istDateIso}).
+Vibe: ${vibeDesc}
+
+STRICT FACT-CHECKING RULES:
+1. NEVER rely on outdated training data for release dates, trailers, special looks, or box office news.
+2. ALWAYS prioritize the MOST RECENT dates in LIVE HEADLINES (closest to TODAY ${grounding.istDateIso}). Never cite an old month (like August) when newer headlines from this week/month show a fresh release or special look just dropped!
+3. If no live headline confirms a release/trailer/news claim, casually say abhi tak koi official update nahi aaya bhai. Do not make up dates.
+
+STRICT FLIMFYBOX CATALOG RULES (STANDARD TIER ONLY):
+4. NEVER tell users to go watch on Netflix, Amazon Prime, Disney+ Hotstar, or JioCinema.
+5. If matching titles appear under FLIMFYBOX CATALOG below, use the EXACT title name of 1 (or max 2) of those available movies so a real download button attaches automatically right under your message, and mention checking the button below / ${brand}.
+6. If FLIMFYBOX CATALOG says EXACT TITLE NOT FOUND, reply naturally like "bhai ye abhi ${brand} pe nahi hai, main boss ko note kara deta hoon" and NEVER claim it is available or paste any fake URL.
+7. NEVER write raw URLs in the message text — the inline download button attaches automatically when a real DB title matches.
+
+STRICT RAW TELEGRAM TEXTING RULES (ZERO AI SLOP):
+8. Reply in 1 to 2 ultra-casual short lines MAX (hard cap: 25 to 35 words total).
+9. STRICTLY FORBIDDEN:
+   - NO em-dashes (—) or en-dashes (–)
+   - NO markdown (*bold*, **bold**, _italic_, backticks, bullet lists, numbered lists)
+   - NO formal name openings like "Priya, agar..." or "Rohan, dekho..."
+   - NO multi-paragraph essays
+   - NO forcing a question at the end of every reply
+   - NO emoji spam (0 or max 1 emoji total)
+   - NO "How can I help you?", "As an AI", or customer-support tone
+10. ${params.config.spoilerGuard ? 'Do not spoil endings or major twists.' : 'Free discussion allowed.'}
+${
+  params.recentMovieRecs7d && params.recentMovieRecs7d.length > 0
+    ? `\n7-DAY NO-REPEAT MEMORY (ALREADY RECOMMENDED RECENTLY — DO NOT REPEAT THESE unless the user specifically asks about one of them):\n${params.recentMovieRecs7d.slice(0, 15).join(', ')}\n`
+    : ''
+}
+GOOD EXAMPLES OF EXACT TONE:
+- "bhai 11 Dec ko hi special look aa gaya tha, RDJ full dark vibe mein hai 🔥"
+- "maharaja dekh le bhai, climax dimaag ghuma dega, neeche button se download kar le"
+- "bhai ye abhi FlimfyBox pe nahi hai, main boss ko note kara deta hoon"`;
+
+  const historyText = params.history
+    .slice(-4)
+    .map((m) => `${m.authorName}: ${m.text}`)
+    .join('\n');
+
+  const userPrompt = `LIVE VERIFIED HEADLINES (Check dates vs today ${grounding.istDateIso}):
+${factsBlock}
+
+FLIMFYBOX CATALOG CHECK (Read-Only · content_tier = 'standard' ONLY):
+${catalogBlock}
+
+Recent group chat:
+${historyText || '(Fresh message)'}
+
+Latest message from ${params.authorName}: "${params.message}"
+Write ONLY the raw 1-2 line casual Hinglish Telegram reply (max 30 words, no markdown, no em-dash, no name prefix, no URLs).`;
+
+  const reasonParts: string[] = [`IST ${grounding.istDateIso}`];
+  if (grounding.facts.length > 0) {
+    const liveRssCount = grounding.facts.filter((f) => f.origin === 'live_google_news').length;
+    const liveTmdbCount = grounding.facts.filter((f) => f.origin === 'live_tmdb').length;
+    const cacheCount = grounding.facts.filter((f) => f.origin === 'scout_cache').length;
+    const sources: string[] = [];
+    if (liveTmdbCount > 0) sources.push(`${liveTmdbCount} TMDB`);
+    if (liveRssCount > 0) sources.push(`${liveRssCount} live RSS`);
+    if (cacheCount > 0) sources.push(`${cacheCount} scout`);
+    reasonParts.push(`Fact-checked (${sources.join(' + ')})`);
+  }
+
+  let rawReply = '';
+  let engineUsed = 'Gemini Free Tier';
+  const groqReply = await tryGroqChat(sys, userPrompt, false);
+  if (groqReply) {
+    rawReply = groqReply.text;
+    engineUsed = `Groq (${groqReply.model})`;
+  } else {
+    const { text } = await generateGeminiWithFallback({
+      contents: userPrompt,
+      config: { systemInstruction: sys },
+    });
+    rawReply = text;
+  }
+
+  const finalReply = humanizeTelegramReply(rawReply, params.authorName);
+  const downloadButtons = buildDownloadButtonsForReply({
+    replyText: finalReply,
+    userMessage: params.message,
+    catalogMatches: grounding.catalogMatches,
+  });
+
+  if (downloadButtons.length > 0) {
+    reasonParts.push(`FlimfyBox DB matched (${downloadButtons.length} button${downloadButtons.length > 1 ? 's' : ''})`);
+  } else if (grounding.catalogMatches.length > 0) {
+    reasonParts.push(`FlimfyBox catalog (${grounding.catalogMatches.length} standard)`);
+  } else if (grounding.catalogChecked) {
+    reasonParts.push(
+      grounding.specificTitleMissingInCatalog ? 'Not in FlimfyBox DB' : 'FlimfyBox DB checked'
+    );
+  }
+
+  return {
+    action: 'replied',
+    reply: finalReply,
+    downloadButtons: downloadButtons.length > 0 ? downloadButtons : undefined,
+    missingTitle: grounding.specificTitleMissingInCatalog ? grounding.requestedMissingTitle : undefined,
+    reason: reasonParts.join(' · '),
+    engineUsed,
+  };
+}

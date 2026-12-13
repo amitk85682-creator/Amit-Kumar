@@ -1,0 +1,705 @@
+{
+  "brandName": "FlimfyBox",
+  "channelHandle": "@FlimfyBox",
+  "mode": "approval",
+  "scoutIntervalHours": 1,
+  "competitorHandles": [
+    "tseries",
+    "Marvel_Studios_News",
+    "hollywoodmoviesnews"
+  ],
+  "schedule": [
+    {
+      "id": "slot_morning",
+      "label": "Morning Hype & Festival Drop",
+      "enabled": true,
+      "timeIst": "09:30",
+      "contentType": "Festival Poster / Upcoming Countdown"
+    },
+    {
+      "id": "slot_afternoon",
+      "label": "Bollywood & OTT News Desk",
+      "enabled": true,
+      "timeIst": "14:30",
+      "contentType": "Breaking News Card + Hinglish Take"
+    },
+    {
+      "id": "slot_evening",
+      "label": "Trailer Reaction & Poll",
+      "enabled": true,
+      "timeIst": "19:30",
+      "contentType": "YouTube Drop Breakdown + Poll"
+    },
+    {
+      "id": "slot_night",
+      "label": "Midnight Watchlist Adda",
+      "enabled": true,
+      "timeIst": "22:30",
+      "contentType": "Underrated OTT Pick / Movie Debate"
+    }
+  ],
+  "dostConfig": {
+    "enabled": true,
+    "spamFilterEnabled": true,
+    "replyProbability": 0.7,
+    "banterStyle": "chill",
+    "spoilerGuard": true
+  },
+  "groupBridge": {
+    "enabled": true,
+    "maxPerDay": 2,
+    "publicChannelHandle": "FlimfyBoxx",
+    "sentTodayDateIst": "2026-12-13",
+    "sentTodayCount": 0,
+    "lastBridgedAt": null
+  },
+  "memory7d": [
+    {
+      "id": "mem_ecf43c27",
+      "kind": "movie_rec",
+      "topic": "Antim: The Final Truth",
+      "tokens": [
+        "antim",
+        "final",
+        "truth"
+      ],
+      "recordedAt": "2026-12-13T12:24:14.796Z"
+    },
+    {
+      "id": "mem_e8d67172",
+      "kind": "movie_rec",
+      "topic": "Bombay to Bangkok",
+      "tokens": [
+        "bombay",
+        "bangkok"
+      ],
+      "recordedAt": "2026-12-13T12:22:14.982Z"
+    },
+    {
+      "id": "mem_6c3be54c",
+      "kind": "movie_rec",
+      "topic": "P.I. Meena",
+      "tokens": [
+        "meena"
+      ],
+      "recordedAt": "2026-12-13T12:07:28.222Z"
+    }
+  ],
+  "missingRequests": [],
+  "recentGroupChatter24h": [],
+  "brainLogs": [
+    {
+      "id": "blog_447f60cd",
+      "decidedAt": "2026-12-13T12:54:33.409Z",
+      "istClockLabel": "Sun, 2026-12-13 · 06:24 pm IST",
+      "action": "SPOTLIGHT_DB_MOVIE",
+      "reasoningHinglish": "Group mein koi chat nahi hai aur weekend vibe hai, isliye ek fresh Malayalam comedy horror spotlight karte hain",
+      "chosenTitle": "Secret of Kalinga",
+      "chosenMovieId": "20051",
+      "executionOutcome": "sent_admin_pm",
+      "outcomeDetail": "Sent \"Secret of Kalinga (2026)\" preview + Brain thought to Admin PM for 1-Tap Approval.",
+      "engineUsed": "Groq (openai/gpt-oss-120b)",
+      "observedSummary": {
+        "groupMessages24h": 0,
+        "latestDbMoviesCount": 12,
+        "freshSignalsCount": 12,
+        "memory7dCount": 3,
+        "festivalOrWeekend": "Weekend Watchlist Club (13/12/2026 IST)"
+      },
+      "trigger": "auto_2h"
+    }
+  ],
+  "lastBrainCycleAt": "2026-12-13T12:54:33.409Z",
+  "lastAutoSlotKeys": [],
+  "queue": [
+    {
+      "id": "brain_fadccad134",
+      "status": "pending",
+      "createdAt": "2026-12-13T12:54:29.931Z",
+      "sourceTitle": "Secret of Kalinga",
+      "sourceLabel": "FlimfyBox DB Spotlight",
+      "sourceUrl": "https://flimfybox-bot-yht0.onrender.com/watch/20051",
+      "sourceCategory": "tmdb",
+      "isVerifiedLive": true,
+      "hypeStage": "standard",
+      "kicker": "DB SPOTLIGHT",
+      "headline": "Secret of Kalinga (2026)",
+      "subline": "Comedy, Horror, Mystery · Malayalam",
+      "caption": "🎬 Secret of Kalinga (2026)\n⭐ 7.0/10 · Comedy, Horror, Mystery · Malayalam\n\nWeekend watchlist ke liye ek fresh Malayalam horror-comedy, dekhna mat bhoolna!",
+      "pollQuestion": "",
+      "pollOptions": [],
+      "posterTheme": "premiere",
+      "backdropPreset": "premiere",
+      "engineUsed": "Groq (openai/gpt-oss-120b)",
+      "brainAction": "SPOTLIGHT_DB_MOVIE",
+      "brainReasoning": "Group mein koi chat nahi hai aur weekend vibe hai, isliye ek fresh Malayalam comedy horror spotlight karte hain",
+      "downloadLabel": "📤 Click Here To Download 📤",
+      "downloadUrl": "https://flimfybox-bot-yht0.onrender.com/watch/20051",
+      "posterUrl": "https://image.tmdb.org/t/p/original/swhNOUQOgy15D40W4LyRp0tDgu6.jpg",
+      "adminPmSent": true
+    },
+    {
+      "id": "draft_a4f060226a",
+      "kicker": "NEW UPDATE",
+      "status": "pending",
+      "caption": "Avengers Doomsday ka naya update aa gaya hai 🔥\nBas ek hafta bacha hai release ke liye.",
+      "subline": "Get ready for the biggest battle",
+      "headline": "Avengers Doomsday One Week",
+      "createdAt": "2026-12-13T12:07:09.299Z",
+      "hypeStage": "standard",
+      "sourceUrl": "https://www.youtube.com/watch?v=_VpZAoZrxyU",
+      "engineUsed": "Gemini Free Tier",
+      "adminPmSent": true,
+      "pollOptions": [
+        "First day",
+        "OTT pe",
+        "Skip"
+      ],
+      "posterSaved": true,
+      "posterTheme": "hype",
+      "sourceLabel": "YouTube · Marvel Entertainment",
+      "sourceTitle": "ONE WEEK. #AvengersDoomsday",
+      "pollQuestion": "First day theatre jaoge?",
+      "backdropPreset": "blockbuster",
+      "isVerifiedLive": true,
+      "sourceCategory": "trailer",
+      "telegramDelivered": false
+    }
+  ],
+  "lastSignals": [
+    {
+      "id": "fest_3ef94c1204",
+      "source": "Indian Cinema Calendar (IST · 2026-12-13)",
+      "category": "festival",
+      "title": "Weekend Watchlist Club (13/12/2026 IST)",
+      "summary": "Weekend cinema adda — share your honest theatre or OTT pick with FlimfyBox.",
+      "url": "https://www.timeanddate.com/calendar/?year=2026&country=35",
+      "publishedAt": "2026-12-13T18:24:26.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "festival",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "yt_944bdda660",
+      "source": "YouTube · Marvel Entertainment",
+      "category": "trailer",
+      "title": "ONE WEEK. #AvengersDoomsday",
+      "summary": "Official video upload on Marvel Entertainment — ready for instant Hinglish reaction & poll.",
+      "url": "https://www.youtube.com/watch?v=_VpZAoZrxyU",
+      "publishedAt": "2026-12-11T17:51:28+00:00",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "yt_4d2be21e78",
+      "source": "YouTube · Marvel Entertainment",
+      "category": "trailer",
+      "title": "The Emperor Returns | Marvel Rivals Season 12 Trailer | Marvel Rivals",
+      "summary": "Official video upload on Marvel Entertainment — ready for instant Hinglish reaction & poll.",
+      "url": "https://www.youtube.com/watch?v=tJqhOtUIucM",
+      "publishedAt": "2026-12-11T03:02:19+00:00",
+      "isHypeEvent": true,
+      "hypeStage": "post_release",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "yt_47ef72bcf6",
+      "source": "YouTube · Marvel Entertainment",
+      "category": "trailer",
+      "title": "Iman Vellani will return as Ms. Marvel in Avengers: Doomsday.",
+      "summary": "Official video upload on Marvel Entertainment — ready for instant Hinglish reaction & poll.",
+      "url": "https://www.youtube.com/watch?v=8bhA4SeNt4I",
+      "publishedAt": "2026-12-10T18:00:37+00:00",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "tmdb_1a1bccf3f4",
+      "source": "TMDB Free API · Trending",
+      "category": "tmdb",
+      "title": "Avengers: Doomsday (2026)",
+      "summary": "Beloved heroes from three distinct universes are set on a deadly collision course and face an existential threat unlike anything they've ever encountered.",
+      "url": "https://www.themoviedb.org/movie/1003596",
+      "publishedAt": "2026-12-15",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "backdropUrl": "https://image.tmdb.org/t/p/w1280/tXNt66khUBZcusc22INKCeGRr4l.jpg",
+      "recentlyCovered": false
+    },
+    {
+      "id": "tmdb_d6038e627d",
+      "source": "TMDB Free API · Trending",
+      "category": "tmdb",
+      "title": "Bad Day (2026)",
+      "summary": "On one of the worst and wildest days of her life, single mom Joy fights to keep one little promise to her daughter.",
+      "url": "https://www.themoviedb.org/movie/1515392",
+      "publishedAt": "2026-12-11",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "backdropUrl": "https://image.tmdb.org/t/p/w1280/a1Vxv9ExM4LyyQukguWqlQrx8xe.jpg",
+      "recentlyCovered": false
+    },
+    {
+      "id": "tmdb_dde18be365",
+      "source": "TMDB Free API · Trending",
+      "category": "tmdb",
+      "title": "Dune: Part Three (2026)",
+      "summary": "Nearly two decades after he seized control of the Imperium, Paul Atreides is now a ruthless Emperor, and must face the consequences of his reign as old allies return, terrifying new threats emerge, and betrayal lurks in ",
+      "url": "https://www.themoviedb.org/movie/1170608",
+      "publishedAt": "2026-12-15",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "backdropUrl": "https://image.tmdb.org/t/p/w1280/Ab0xvjvnZIbqKUItfX08jf1qH17.jpg",
+      "recentlyCovered": false
+    },
+    {
+      "id": "tmdb_e30f94c55b",
+      "source": "TMDB Free API · Trending",
+      "category": "tmdb",
+      "title": "Wildwood (2026)",
+      "summary": "Prue and her classmate Curtis are drawn into a magical forest filled with enchanted creatures, loyal allies, and formidable adversaries as they embark on a desperate quest to rescue Prue's abducted baby brother from a mu",
+      "url": "https://www.themoviedb.org/movie/791523",
+      "publishedAt": "2026-10-22",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "backdropUrl": "https://image.tmdb.org/t/p/w1280/sl5NJ1vtyhP9Vr88bB4blULsJYp.jpg",
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_3c202a3569",
+      "source": "Google News RSS",
+      "category": "ott",
+      "title": "New OTT releases this weekend: 10 new movies and shows coming on Netflix, JioHotstar, Prime Video and more - The Economic Times",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMiuwJBVV95cUxNeEIwekVRQ2llRGNsYk1acExJcUoxWEhLYnpnV012Q0l0X3BhNzJ3V1BVeGlsSFU0U1BiWEVzSkNKaWYzY211eDN1VFNtQnMydlN6MzhDbjdmbkxOQzJicGlUSFFYb3dTclhZME9QM3",
+      "url": "https://news.google.com/rss/articles/CBMiuwJBVV95cUxNeEIwekVRQ2llRGNsYk1acExJcUoxWEhLYnpnV012Q0l0X3BhNzJ3V1BVeGlsSFU0U1BiWEVzSkNKaWYzY211eDN1VFNtQnMydlN6MzhDbjdmbkxOQzJicGlUSFFYb3dTclhZME9QM3N0Q1Q4eFdFWFRCbWpxLS1uRzJxZktBQThKSVBXTGtvQzVNZEo4M1d5bnF6ZGVQR1BaQy1zbVpsTGdmNFRzOS1YMnpOMXlrSXliU0lfdlJEQ2JkejU2SEZQdHZfTU1CbmpZbFlaaUQ5eUxJNERqaEx1a2dDUWt4Sjc2NnA0Rjlsc0JZUkpud3I0NUl4X0NnODgzRXh3NVBoSmt5VU5uVW90SEdHZUZjajhCTWZJVC1GQ0hxYnpWbEs3WWFYMzJuZU9QMTRyWVZmU3VjM0k?oc=5",
+      "publishedAt": "2026-12-11T12:08:54.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_d48b0ad2d9",
+      "source": "Google News RSS",
+      "category": "ott",
+      "title": "New OTT Releases Today (December 11, 2026): DNK, Nayyi Navelli, Bad Day and more movies and web series to... - Moneycontrol.com",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMilgJBVV95cUxPcTZ2WUhqdTlHTFNwc1JIdUo5NGdtNk9VRHVkX2xyS2FwcVRDb3o4cXhnUzNrUVhYRFA0bFk2aTRVWFlpMnFxQjJRMWFGVGNlcmRSdDdPUnA1M1lxMzhRVlVKMjJmOEZZVlhFekJwdj",
+      "url": "https://news.google.com/rss/articles/CBMilgJBVV95cUxPcTZ2WUhqdTlHTFNwc1JIdUo5NGdtNk9VRHVkX2xyS2FwcVRDb3o4cXhnUzNrUVhYRFA0bFk2aTRVWFlpMnFxQjJRMWFGVGNlcmRSdDdPUnA1M1lxMzhRVlVKMjJmOEZZVlhFekJwdjA1Z3ZoSFVsSzk4Nk9TeXNieklQTkt6QnF3Y1dtRGJta1Y4NFhiS1dMRWpNdTdqSlJfcGtpdFlfRDFDRmZfM1NIWGFveU9ET0NJVHM1NmVDUUFNSlhJV19vNVZ5LXJRSjRyRlExREsxLUY0dGk5eV9xTjJuTHF6M2xURjZEdV9rbS05dEN3ZC1ONE40b0NnSDJhc29BQlEtblJlVHlWWnlrRk5aak4xQdIBmwJBVV95cUxQUlVwREszZVNEVDBPWEpSZ1M0OEE2NzZEUkRFLVFvQVJTRV9fNkNfcGRncnpoODVGdHZVT1BaWnJyNHNRVm51X19NVGJuTnhHY1dGRjZjbnBDcV9RN01GNEZVb1RxcnpybUVsZTl5cTA0TF9sbEJVdTR2anZBaUs5Z1NKRy1TTEc5QlF4ZWxpZGRpRkFwNlFUSGZYN0l6SjROS05iN3RhOUtXaWFXak5tTzFGUzdja1RsYllELTNaYmdNN2pJdG12bDFTQlNmUGNOZjQxdXNNWFBBNjV1WTRWVl9FbzF0dk16UEd2Ul92bUNWYUVpWXNQS0NJTlE1OTVGN3lRNFNrNHJnWFpZbEhjNGk1MjFiNVNEWlJZ?oc=5",
+      "publishedAt": "2026-12-11T09:37:50.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_4a6ab290dd",
+      "source": "Google News RSS",
+      "category": "ott",
+      "title": "Latest OTT releases (November 23-November 29): 17 new movies and TV shows on Netflix, Prime Video, JioHotstar and more - Vogue India",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMiugFBVV95cUxPRGl5UkpwVzJxejUzTko4ZTJOTHlucUROMkRxYUY2ZWlOWDJuYjNISV9pSzE1S3BNSFRiZFd3MDg1QWp0QTNiTGNwNDUwY3ZFMC1ZSlRaaVJnVVBWWVluNGJWU2RlWDRXeGQyUXFzVj",
+      "url": "https://news.google.com/rss/articles/CBMiugFBVV95cUxPRGl5UkpwVzJxejUzTko4ZTJOTHlucUROMkRxYUY2ZWlOWDJuYjNISV9pSzE1S3BNSFRiZFd3MDg1QWp0QTNiTGNwNDUwY3ZFMC1ZSlRaaVJnVVBWWVluNGJWU2RlWDRXeGQyUXFzVjdzZ3NkMFFWWFlmODJ6OWJXWm9rZ1ZmNHQ3NjZRaUFBVWVNZF85ODlQZUtrbXR2R0JqZm5sdlp3bTFaUWtQTDhhd0RybjNfcTM5cVE?oc=5",
+      "publishedAt": "2026-11-23T08:00:00.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_10c2d311f2",
+      "source": "Google News RSS",
+      "category": "hollywood",
+      "title": "'Avengers: Doomsday' advance booking: Robert Downey Jr, Chris Evans, Chris Hemsworth's film sells 38.41 l - The Times of India",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMihANBVV95cUxOc0FoYlIxejZ2cHBTbW9mWHVXMmdNMGtZR0N1WFdzaU1XWHdDV0lTdmJTMFo4dWwweE5aUE1kcmJsWmNCbGN4SFBzTWhWeXZjZlVOdnRDcURxMElpRFNnYUhDalJKSkVJOUJ0RFEzOH",
+      "url": "https://news.google.com/rss/articles/CBMihANBVV95cUxOc0FoYlIxejZ2cHBTbW9mWHVXMmdNMGtZR0N1WFdzaU1XWHdDV0lTdmJTMFo4dWwweE5aUE1kcmJsWmNCbGN4SFBzTWhWeXZjZlVOdnRDcURxMElpRFNnYUhDalJKSkVJOUJ0RFEzOHlmeUJFeVMtRDkzczZQSVRJOWpnMlo0bmJ2cVlBaGlaNy1KRnZMOHpvVUt0VHVZeUhpd0ZJc1dBenJCYUt4eDlRUXlEbTlLYXhhamoyNTI2RlBXd0hVM0FnRFFUbUVJeHBPTkRzencyd01VRTF6SkdldXdOYnRaRjVwSWpXSTkxSnNPVmVzOVZQY0F0N0RwdzZOZGlSV3V5dFZwTC00Smt5Y0E3TDF1VXJKSnJiUlhoR2tuLXQ0MDhGTFV1TWhZaTBpR0Y3NU9wYWJEY2dkckplWTA4a0Vua29jWUlvME9zWDRFN0syOFNoUHNlSEpYOVpkQlUtdGwtajZuQk04ZDVGRzVWTThZM3YzVGhpWTVjQ0RqN3BM0gGKA0FVX3lxTE1DVmtNUFlpTEg2TVRYRzhDSHljd21XSUExaHFDNVdzZDZrUFlKOWUwZ041bHhJaW9HSmUzeWFDVDc4M045Tl9BMHNUVDc1S0NTcUcyUm9hMTBLS09RZjloOG5RYUlwQmJrWVlZMm5JcnVOX2ttcUwtSG85aGZoVjBKblZaX0cyQS1sUl9lSC1kTmJrSTdISzRZQk5aSDRZNzcyTkZoQi03bmxlbm1pb1BmQUlHTjVIak1zRHByQTdoYWYwakF3UnllelF1RGJRQm5OZUpJSl9rdHRDUFY1NUliam9OT3dIUzM5aWNMZDQyNmhjMjZaWUdVQks5VW9QVmVUdXFLTFRQYWh4YXdZNFJIcVRka0YxOW14OGtwM3NuU3JaSWpoSTZhUGVhOVZwczNTcUtMQ1puSUFDR2dHeV9XQl9qX052bElPV0xRSEo3VDZUZld3RzJXdV96TEM4bkxRZEdUTUtkeDJjMWZkSkhGZVBoRlVyTVBCY01vQV80TWx4WHJhU0Rua0E?oc=5",
+      "publishedAt": "2026-12-13T01:12:00.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_607277d66c",
+      "source": "Google News RSS",
+      "category": "hollywood",
+      "title": "'Avengers: Doomsday' is almost here: Everything to know about the film - ABC News - Breaking News, Latest News and Videos",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMijwFBVV95cUxOT0JuWWI0VDBvTkhNSzJaUlh3aXNvZWlFTmRzTVlhVVlscEtPRkotYWhvMHM1REJpNmM2LUpJZWxVSk1wZV94ZE1GYWQtSnlacjdRMTUtaTljWTJ4ZktQVnpPSHJ5dTVyQ2xyOTFfOE",
+      "url": "https://news.google.com/rss/articles/CBMijwFBVV95cUxOT0JuWWI0VDBvTkhNSzJaUlh3aXNvZWlFTmRzTVlhVVlscEtPRkotYWhvMHM1REJpNmM2LUpJZWxVSk1wZV94ZE1GYWQtSnlacjdRMTUtaTljWTJ4ZktQVnpPSHJ5dTVyQ2xyOTFfOEEtQllSTzI0U1F3QUxuNnNDVTJFTEFNd2hxTWwwalJad9IBlAFBVV95cUxNWGZodTk3ODBoMlNLTjd3X3lVNmNySWU2X2h6U2N5UUY2WElNdVFldlFUU0htSlFRdE0yYjRRLWd5QXJoUlRwZkhISkl2NlFFT3FoX0tWcW1XZjV2WlNwdHR4eWJYMW1DWXMtVXktTHlBcTRaaW1ScHZWRXVmSUFacnV2SUlDMGRnVEtIamhHZjRRVl9I?oc=5",
+      "publishedAt": "2026-12-11T22:15:11.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_212de5e2b1",
+      "source": "Google News RSS",
+      "category": "hollywood",
+      "title": "New Avengers: Doomsday’s Release May Have Just Spoiled Its Shocking Ending - ScreenRant",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMigAFBVV95cUxPNVVTZ3AwN2otSEdjSlU3blVYZUdONk0wdDlRZllkV25pdjQxdzFCM25xSms1YTZzaS1xLXlVMmpLTUVScGFFdFRnWnZFajEzUm5KWERQMmtJYTNJWkc4eF9BNGRrQ3B6RFRQT1RFZW",
+      "url": "https://news.google.com/rss/articles/CBMigAFBVV95cUxPNVVTZ3AwN2otSEdjSlU3blVYZUdONk0wdDlRZllkV25pdjQxdzFCM25xSms1YTZzaS1xLXlVMmpLTUVScGFFdFRnWnZFajEzUm5KWERQMmtJYTNJWkc4eF9BNGRrQ3B6RFRQT1RFZW9rOFIxLUY0dmdIeVJhU043NQ?oc=5",
+      "publishedAt": "2026-12-13T03:19:00.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_c36893c88c",
+      "source": "Google News RSS",
+      "category": "hollywood",
+      "title": "Here’s the official pre-’Avengers: Doomsday’ watchlist, plus what to know ahead of the new Marvel movie - Yahoo",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMingJBVV95cUxQY0U0Wi1nZlIxeGpDWmdMWTBRYm1qeFF1YmNFTXh6WnY2a205VzU2T1Q4eVROTnJZbU5BN01uaXIybkVGTUFhRWg4Tks4RFo3bTBrOENmZENFODhyY1lvb3pFXzd6STdBOEVUQ1V3R0",
+      "url": "https://news.google.com/rss/articles/CBMingJBVV95cUxQY0U0Wi1nZlIxeGpDWmdMWTBRYm1qeFF1YmNFTXh6WnY2a205VzU2T1Q4eVROTnJZbU5BN01uaXIybkVGTUFhRWg4Tks4RFo3bTBrOENmZENFODhyY1lvb3pFXzd6STdBOEVUQ1V3R0ZRd3FkclF0WW0tRkpxNGlFQ1ZZQ0Rrazc3LXhGdTFNbDA0MVpWNlE2dkRDUjQtOVBUdWt4R2pvVWR1TGdIdE5wc2xsYkw5WEp5VHVRUGJsUVBhRkpDSENMcUdGR3Uxa0JKLXlrN0RUVzNjcmlRcnpidmV0djUyUWxzLTgxeERUZ2c2ZXpkdXBNdHNGekYxWFhORGJ3YVpORnYxcUR0dzJWLUlHSWxQTkFMWWNObnV3?oc=5",
+      "publishedAt": "2026-12-10T19:02:12.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_a6d0217709",
+      "source": "Google News RSS",
+      "category": "anime",
+      "title": "'One Piece' UPDATE: Makers announce two films titled 'God Valley', 'Baad'; set to release in 2027, 2029 - The Times of India",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMiiAJBVV95cUxOWm5hdlZabEpoaC1FVnpfVVVQUVNFUkdoZTFpQzBUWnVWQTdJZkduNVB5TVJyWDM2MWx1ZXRUNEFObkdDejktMzZZM2FiX2NXakpCSUxfUWdJME5SM2tNWFM0V0N4WW5fQ25WekViMm",
+      "url": "https://news.google.com/rss/articles/CBMiiAJBVV95cUxOWm5hdlZabEpoaC1FVnpfVVVQUVNFUkdoZTFpQzBUWnVWQTdJZkduNVB5TVJyWDM2MWx1ZXRUNEFObkdDejktMzZZM2FiX2NXakpCSUxfUWdJME5SM2tNWFM0V0N4WW5fQ25WekViMmRkS1p3aTJhOVdEVnRjTVUxNElQaWh3cExSRjdvc2h6NWU2NjYweGdUTl94cEc4Y2NXQkRYdHowUm9ZbjRmV2xob3lGR0JVenNETzVmQVdDLUNyY2V0YjMzS21VM2IzV1pzQWVzcUlDMVFQVUtZbllhMW5ya1ItandHQmRPM1liX2JLd1ZMM1ljNmFlUlQ4eUZNbk5IeVo3T1DSAY4CQVVfeXFMTS1nRkVZRzlkakxoaE1FT21iVWhLQjdSMGJiNmFSNG9lMnVFdzd1QnFNYUZnc1NfWW9zVTJodVpBRUw4TlI4S3V6RXZYQjlyQktsMUQ2N2tqOVE3X1prTnpzb3hKMjUxSVdwMUMxTG5sN2s3eDVITlUtVmFhVjdBSkdWbnA1NVRVckR1Qmw5eUpKUHVzYVpvUnNQRl9rWThXUEc0WHQxSTVERUc1alF2YmxSWG5TRVdaV0VONHo2UjdnNjNPWi0wVWQ4REJELUcyNnVfM2kzTlUyamx2V2tmaFlUZ0lXQW9FVFk0ZnRBYVdvRldiUGhLSmJuOU5IZUFocWZJVTA3R2lNLXh4d1J3?oc=5",
+      "publishedAt": "2026-08-24T07:00:00.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "pre_hype",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_e933f28d19",
+      "source": "Google News RSS",
+      "category": "anime",
+      "title": "Crunchyroll Officially Adds All 1,180 One Piece Episodes in Major International Expansion - Comic Book Resources",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMie0FVX3lxTE53ZUUtcDFCRmNBSmpEbFQyWDFRTXNlYVk0MUVmaEY5cGQxRFJpZkp3WDNkY2NPbUZ6QjhKS01yUGh0VGhQXzBQaUdFaklpaGFac1ZnXzFFa0RKS25PaEFRQU1HdEJvcW04NE1uUG5fND",
+      "url": "https://news.google.com/rss/articles/CBMie0FVX3lxTE53ZUUtcDFCRmNBSmpEbFQyWDFRTXNlYVk0MUVmaEY5cGQxRFJpZkp3WDNkY2NPbUZ6QjhKS01yUGh0VGhQXzBQaUdFaklpaGFac1ZnXzFFa0RKS25PaEFRQU1HdEJvcW04NE1uUG5fNDZyYVFlc1ZsdGVHVQ?oc=5",
+      "publishedAt": "2026-10-29T07:00:00.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_fe5ed2994f",
+      "source": "Google News RSS",
+      "category": "bollywood",
+      "title": "Mr Bhaarath Box Office Collection Day 2: Tamil Film Jumps 50% — Check Earnings - NDTV Profit",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMi_AFBVV95cUxONlBfeDFIV1BsRFc2VnVVZEtibFA4SVRGOWRRcVhoTWRaVnE4VnQxeElwV2FqcDBGYXk2bVczMlVuTzNadmlFZzdGTWdNWmdseGpRbVlwWlNqNHlYZ1AyNGdkUFUwa3RSbmlDZGhEZW",
+      "url": "https://news.google.com/rss/articles/CBMi_AFBVV95cUxONlBfeDFIV1BsRFc2VnVVZEtibFA4SVRGOWRRcVhoTWRaVnE4VnQxeElwV2FqcDBGYXk2bVczMlVuTzNadmlFZzdGTWdNWmdseGpRbVlwWlNqNHlYZ1AyNGdkUFUwa3RSbmlDZGhEZW9OMFJEZ3VXNE9BZEMwRGZqbks4emh4T3AzZC0tZjhOZ2ZjTThBekZmZjBmcEJrMnpBQk9INjg0Mk01VXdsdHNZeUpmcWFiMVhYZ3dhU1UxaTMzNG0wWHBiWU1VZzRvOE91ZTBuYm1IS3huSGtNNlZWSk5GWFVUWjZoQXVrOGo4dm9KOXlPcmJhZk4zTlE?oc=5",
+      "publishedAt": "2026-12-13T07:52:31.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_d4dc934dc8",
+      "source": "Google News RSS",
+      "category": "bollywood",
+      "title": "Salman Khan acknowledges Maatrubhumi got scathing audience reactions, addresses box office underperformace: 'Some people cried, some abused us' | Bollywood - Hindustan Times",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMiuAJBVV95cUxOX3dWNmhsRjJqUlBLaUwwZGR2eHkxMkI2UVFxTWFPMlh3RmczRWpSYW52U2dHelNzS3ZrbmM0a004bWpYeEd5eVJnaE1QRjhlQ1dQbkFlenN5MUZxNXBlUVJxUFQzc1ItRlVTTE13TG",
+      "url": "https://news.google.com/rss/articles/CBMiuAJBVV95cUxOX3dWNmhsRjJqUlBLaUwwZGR2eHkxMkI2UVFxTWFPMlh3RmczRWpSYW52U2dHelNzS3ZrbmM0a004bWpYeEd5eVJnaE1QRjhlQ1dQbkFlenN5MUZxNXBlUVJxUFQzc1ItRlVTTE13TGdqbUx1My14cXdwbWlEQV9SdFdydHo4UzhWUnhwa2NvbWxxcjkyZnItNGJMdC14NEpfWHFEeXkzZmNkMzNxTHJqRmMwSVB0bU1DMnpBTk5EUS1GdkVaOUphelRFS1cxUjdTR1hSNHczQ3hKXzBLX3VhMXFHSVlJQVNrWkJTYXFMT05RemJCWjY3YkNfTDMzZXJOQWxLYUdYb3l1el9qNDA4V3I0RU9uMUoxeW5MNVFoV1ZFX3hVc0p6bUFHRkVIX2k4TEc1VUlQUnDSAb4CQVVfeXFMUE1maFBySmM4aVpRajYtdjlBa2tpRW04djBlTnBzS0Y2dTBKQWRkNThsTXRkWnNvR0hkV0NxdnFCNlhpVnBJVnI0V2dGLUxoM0J0MUliT0ttZEEyRUZRc2RheS1iTG5EZ3gyT3hBQ2Y4R1YzemJMdVRFUnFsUGUtb0NzLUM0Rmp0X0FNd182RzYxYmNfWkJHSzB3LUgtX0Jkc1EyNEdnblpMd1J6a3kxd1FYWFpycXRBckdGdnFjb29lU182cEFzdjFIc1ZxXzFDUVF4SmZLQUd1VzEzbC05WGtOZ3lBNTliZ1VFZnZJVlJDSjNpbGdrVkZNVE80SmRLRWMtcGRRRHdEOXd4WWJDQVFCVlM3YlNvMmhmMGxxTTBkTXpiNDQ4c29CWnV4R1JLbGFJcURDOE54MXdUalln?oc=5",
+      "publishedAt": "2026-12-13T03:53:31.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_278129977c",
+      "source": "Google News RSS",
+      "category": "bollywood",
+      "title": "Maatrubhumi vs Eetha Box Office Collection Day 9: Shraddha Kapoor's Film Leads With A High Margin, To Cross Rs 100 Crore Mark - NDTV",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMi-gFBVV95cUxNOHJiWXo4SHZLX2NIbjZwVjJvdkdCcVgwcG13ZmZiem5kWDhXU1c1ZksxNGptY2hPUERqYXFJOXc1SmFkVHBkczEyak1YNHp3X0xtWFVsZ25mb3dWNkpzekdWb0JJR2FmQVlaTlRXRG",
+      "url": "https://news.google.com/rss/articles/CBMi-gFBVV95cUxNOHJiWXo4SHZLX2NIbjZwVjJvdkdCcVgwcG13ZmZiem5kWDhXU1c1ZksxNGptY2hPUERqYXFJOXc1SmFkVHBkczEyak1YNHp3X0xtWFVsZ25mb3dWNkpzekdWb0JJR2FmQVlaTlRXRGE4SE41NVprSjFSZ1NITlBxZ0hQSnRnTllwOVNwN1AtRGFNRWcyTzhZMkcxMUJ4NHB5OWpRUmowX0pIN19faWtaeWJYUmhpMjhKb0lxNk9hUWYtd183dUptbHRZeEdrSWt2UngwaFZQbWxmUmYtNTdtdHRYYzhzZ0x4bF9BUU92Z2E0VjkxWUItc3VR0gGCAkFVX3lxTE5TVUdnTHlvaGtFUG1RdDY1aTFXeVpMai1TTzk3ZTQ3eHRMazZzbElHX0c4Y25DZFhkMk02Y3pvdUpGV1Eyd0FMaVBtLUtuZGlIc1FmTXpmdEthcGR5OGd5QmtzdWdjLUs0cGRKOHJ4Y2JWUDh3cXdEZnhOa0p1V0JZUzc3OUxWYlFGY0tmTzZibEZ3WU9sa19pcmF3NndSaWxLcjZBMUh6OUVlYlVsY2huSTE3VDVEQWVwVl82TzF3c3IwX3oxU1VTZzN4Q3lpZ0RFd2M4YmNXbEhVWmJHM3ZQS2ZndDhYeEpNU1VROE1Pbkx1M2R6ci1rNDJpT08yVERWUQ?oc=5",
+      "publishedAt": "2026-12-13T04:28:24.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "gnews_a10e2d6ce8",
+      "source": "Google News RSS",
+      "category": "bollywood",
+      "title": "Salman Khan Breaks Silence On Maatrubhumi Box Office Failure: 'Bahar Galiyaan Bakte Hue Aye' - News18",
+      "summary": "<a href=\"https://news.google.com/rss/articles/CBMi2wFBVV95cUxPcVlFem5zRzFmV0lGNnc4aEpTbTdFLTE5aTlvd2tZSkRoZi12aHNTSUVlNXpvZ0xhS21QbjRITWVDZGhvN29Ha1VMOUhXSHhnZWJYbXRwQ24wZk1wTFgyUFRvbGpncW43T0JoN3ZYUk",
+      "url": "https://news.google.com/rss/articles/CBMi2wFBVV95cUxPcVlFem5zRzFmV0lGNnc4aEpTbTdFLTE5aTlvd2tZSkRoZi12aHNTSUVlNXpvZ0xhS21QbjRITWVDZGhvN29Ha1VMOUhXSHhnZWJYbXRwQ24wZk1wTFgyUFRvbGpncW43T0JoN3ZYUk1vSFNwY29EMHlaWnc2MFZYQzBURUh0NWR6dW1kbHRXUUlScUpza1ZtdklkVzBoRGNLSDRHT09McFNtYUF0SkJEX3pXTFdaX1BnZm16ZHp0ZmE3ZE5IRmUxMVFNQnFRWWNyMXAzNEZrSzlFdTjSAeABQVVfeXFMUGE2Z2F3ZjNNVjZaY1U3TXMtX0RoQlNYQXRxZWx3UVJ1VzQ2NkdQTzBoc0YwWVBDaWRrVFp3QWpFbC1rMy1LOWZqYmZMNzF6S0Z4QlNqOXdGb292ZHZ2czBheUVlSWhKX0FlQS1NOXdaelczai1MNHZPdTNaNnAxR1RxV2dyT3NxNUtqM0I2RDVhMGVObmZibU1nY2M2NmNaeC02eFlTNExaOHRlN3NXOTRXSmFTZFE5b2FsdklQX0ZYY3FvWVRZV2F0WnZmdE16QVhBMTl3SHBuMlFMQWpYWEE?oc=5",
+      "publishedAt": "2026-12-13T01:10:41.000Z",
+      "isHypeEvent": true,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "yt_22005008e4",
+      "source": "YouTube · Netflix India",
+      "category": "trailer",
+      "title": "Drishyam’s WILDEST Twist Yet! 😱 | Ajay Devgn | Jaideep Ahlawat | Netflix India",
+      "summary": "Official video upload on Netflix India — ready for instant Hinglish reaction & poll.",
+      "url": "https://www.youtube.com/watch?v=c9IYMR3g8oE",
+      "publishedAt": "2026-12-13T10:30:00+00:00",
+      "isHypeEvent": false,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "yt_bfcaf4e1bf",
+      "source": "YouTube · Netflix India",
+      "category": "trailer",
+      "title": "FUNNIEST Housefull Moments 🤣🔥 | Akshay Kumar, Riteish Deshmukh & More | Netflix India",
+      "summary": "Official video upload on Netflix India — ready for instant Hinglish reaction & poll.",
+      "url": "https://www.youtube.com/watch?v=PD5pb9gXj6g",
+      "publishedAt": "2026-12-13T08:30:00+00:00",
+      "isHypeEvent": false,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "yt_386c0db823",
+      "source": "YouTube · Netflix India",
+      "category": "trailer",
+      "title": "Nazriya Sends The Goons FLYING in the Air | Scene | Netflix India",
+      "summary": "Official video upload on Netflix India — ready for instant Hinglish reaction & poll.",
+      "url": "https://www.youtube.com/watch?v=m64BpKjKCk4",
+      "publishedAt": "2026-12-13T06:30:00+00:00",
+      "isHypeEvent": false,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "yt_77a932921b",
+      "source": "YouTube · Yash Raj Films",
+      "category": "trailer",
+      "title": "A little #BarbaadReprise magic for you | #Saiyaara | #AhaanPanday | #AneetPadda",
+      "summary": "Official video upload on Yash Raj Films — ready for instant Hinglish reaction & poll.",
+      "url": "https://www.youtube.com/watch?v=lIcbE5m2m5U",
+      "publishedAt": "2026-12-13T04:30:36+00:00",
+      "isHypeEvent": false,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "yt_90b23e1fcc",
+      "source": "YouTube · Yash Raj Films",
+      "category": "trailer",
+      "title": "#SaifAliKhan and #PreityZinta's banter never misses ❤️| #SalaamNamaste | #drama | #romcom",
+      "summary": "Official video upload on Yash Raj Films — ready for instant Hinglish reaction & poll.",
+      "url": "https://www.youtube.com/watch?v=h-uwAgQhRcQ",
+      "publishedAt": "2026-12-12T11:30:17+00:00",
+      "isHypeEvent": false,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "yt_10cbfd80a3",
+      "source": "YouTube · Yash Raj Films",
+      "category": "trailer",
+      "title": "Lyrical | Dil To Pagal Hai Song | Shah Rukh Khan, Madhuri, Karisma, Akshay |Uttam, Lata, Udit, Anand",
+      "summary": "Official video upload on Yash Raj Films — ready for instant Hinglish reaction & poll.",
+      "url": "https://www.youtube.com/watch?v=qz2dJ5zGKF8",
+      "publishedAt": "2026-12-11T11:30:38+00:00",
+      "isHypeEvent": false,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "recentlyCovered": false
+    },
+    {
+      "id": "tmdb_805161660c",
+      "source": "TMDB Free API · Trending",
+      "category": "tmdb",
+      "title": "Proxies (2026)",
+      "summary": "A man walks into a police station with a confession, but soon reveals a larger scheme that sets off a twisted game connected to an impossible murder.",
+      "url": "https://www.themoviedb.org/movie/1623160",
+      "publishedAt": "2026-12-11",
+      "isHypeEvent": false,
+      "hypeStage": "standard",
+      "isVerifiedLive": true,
+      "backdropUrl": "https://image.tmdb.org/t/p/w1280/o8lwVSOsDpSrnxPi3C10lx1bPj3.jpg",
+      "recentlyCovered": false
+    }
+  ],
+  "lastScoutedAt": "2026-12-13T12:54:27.837Z",
+  "dailyBrief": {
+    "content": "Morning Boss! Full Autopilot active hai. Update: 2 drafts approval ke liye pending hain, aaj 0 published.\n\n1. Aaj Ka Sabse Bada Hype\n- Weekend Watchlist ka mood set ho raha hai. Trending Bollywood aur Hollywood buzz par audience kaafi active hai, log fresh binge options dhoondh rahe hain.\n\n2. Recommended 3-Post Plan\n- 12:30 PM IST: Trending Bollywood/Hollywood buzz par crisp update (pending draft use kar sakte hain).\n- 4:00 PM IST: Weekend Watchlist Top 5 (OTT aur Theatre mix).\n- 8:30 PM IST: Night-binge hidden gem recommendation (high share aur save potential).\n\n3. Competitor / Channel Buzz Watch\n- Baaki entertainment pages abhi sirf generic trailers aur clips push kar rahe hain. Humara curated watchlist aur sharp take aaj humein clean edge dega.\n\n4. Group Engagement Idea\n- Community Movie-Dost mein quick poll daalte hain: \"Iss weekend kya mood hai - Bollywood masala ya Hollywood thriller?\" Easy question se fast replies aayenge.",
+    "engineUsed": "Gemini Free Tier",
+    "generatedAt": "2026-12-13T09:10:35.838Z",
+    "signalCount": 0
+  },
+  "spamBlockedCount": 0,
+  "aiCallsSavedCount": 0,
+  "metricsVersion": 2,
+  "authPasswordHash": "scrypt:2945f881d94dd7743b80062445dcd79c:47e1df814898c4cc65c4c84897d7f13be079f7c0920c87200dc59d4049e4cee5163dca4afd2a4f0eac91e23e9fb1c41f2fb56080746d1c38a9f58c7f1594fbaf",
+  "lastMonitorReport": {
+    "group": {
+      "id": -1003930961567,
+      "ok": true,
+      "title": "FlimfyBox",
+      "target": "-1003930961567",
+      "chatType": "supergroup",
+      "username": "FlimfyBoxRequest",
+      "botStatus": "administrator",
+      "adminCount": 3,
+      "configured": true,
+      "description": "𝐃𝐢𝐫𝐞𝐜𝐭 𝐃𝐨𝐰𝐧𝐥𝐨𝐚𝐝 𝐅𝐢𝐥𝐞 (𝐍𝐨 𝗕𝗮𝗸𝗰𝗵𝗼𝗱𝗶)\nAny Problem DM Admins\n➲Owner  @ownermahi\n➲Owner  @amit_owner\n\nHollywood (Hin Dubbed)\n▪️ South Indian Movies\n▪️ Netflix & Amazon\n▪️Bollywood\n𝐇𝐢𝐠𝐡-𝐐𝐮𝐚𝐥𝐢𝐭𝐲 𝐌𝐨𝐯𝐢𝐞𝐬 & 𝐖𝐞𝐛 𝐒𝐞",
+      "memberCount": 214,
+      "canPinMessages": true,
+      "canDeleteMessages": true,
+      "canRestrictMembers": true,
+      "privacyDisabledForBot": true
+    },
+    "issues": [
+      {
+        "area": "Public Channel · @Marvel_Studios_News",
+        "message": "@Marvel_Studios_News is either private, does not exist, or has public web preview disabled.",
+        "severity": "warning"
+      },
+      {
+        "area": "Public Channel · @hollywoodmoviesnews",
+        "message": "@hollywoodmoviesnews is either private, does not exist, or has public web preview disabled.",
+        "severity": "warning"
+      }
+    ],
+    "adminPm": {
+      "id": 8675088364,
+      "ok": true,
+      "name": "ÃⓂιŦ",
+      "target": "8675088364",
+      "username": "amit_owner",
+      "configured": true,
+      "pmTestSent": true
+    },
+    "channel": {
+      "id": -1003916450868,
+      "ok": true,
+      "title": "FlimfyBox",
+      "target": "-1003916450868",
+      "avgViews": 0,
+      "topViews": 0,
+      "username": "FlimfyBoxx",
+      "botStatus": "administrator",
+      "configured": true,
+      "description": "𝐃𝐢𝐫𝐞𝐜𝐭 𝐃𝐨𝐰𝐧𝐥𝐨𝐚𝐝 𝐅𝐢𝐥𝐞 (𝐍𝐨 𝗕𝗮𝗸𝗰𝗵𝗼𝗱𝗶)\nAny Problem DM Admins\n➲Owner  @ownermahi\n➲Owner  @amit_owner\n\nHollywood (Hin Dubbed)\n▪️ South Indian Movies\n▪️ Netflix & Amazon\n▪️Bollywood\n𝐇𝐢𝐠𝐡-𝐐𝐮𝐚𝐥𝐢𝐭𝐲 𝐌𝐨𝐯𝐢𝐞𝐬 & 𝐖𝐞𝐛 𝐒𝐞",
+      "memberCount": 60,
+      "recentPosts": [],
+      "canEditMessages": true,
+      "canPostMessages": true,
+      "publicPreviewUrl": "https://t.me/s/FlimfyBoxx",
+      "recentPostsCount": 0,
+      "canDeleteMessages": true,
+      "publicPreviewNote": "Checked https://t.me/s/FlimfyBoxx using resolved @FlimfyBoxx, but Telegram redirected to https://t.me/FlimfyBoxx (public web preview is restricted or not enabled by Telegram for @FlimfyBoxx).",
+      "hasProtectedContent": false,
+      "publicPreviewHandle": "FlimfyBoxx"
+    },
+    "botAccount": {
+      "id": 9060637664,
+      "ok": true,
+      "username": "FlimfyBoxAutoBot",
+      "firstName": "FlimfyBoxAutoBot",
+      "configured": true,
+      "canJoinGroups": true,
+      "supportsInlineQueries": false,
+      "canReadAllGroupMessages": true
+    },
+    "durationMs": 7404,
+    "feedChecks": [
+      {
+        "ok": true,
+        "kind": "rss",
+        "name": "Google News India RSS",
+        "detail": "100 live headlines fetched",
+        "itemCount": 100,
+        "latencyMs": 1088
+      },
+      {
+        "ok": true,
+        "kind": "youtube",
+        "name": "YouTube Official Trailers RSS",
+        "detail": "15 recent official videos readable",
+        "itemCount": 15,
+        "latencyMs": 23
+      },
+      {
+        "ok": true,
+        "kind": "tmdb",
+        "name": "TMDB Free API",
+        "detail": "20 trending movies + HD backdrops ready",
+        "itemCount": 20,
+        "latencyMs": 575
+      },
+      {
+        "ok": true,
+        "kind": "ai",
+        "name": "Gemini Free Tier (Server SDK)",
+        "detail": "GEMINI_API_KEY configured on server",
+        "itemCount": 1,
+        "latencyMs": 0
+      },
+      {
+        "ok": true,
+        "kind": "ai",
+        "name": "Groq Free Tier (Llama 3.3 70B)",
+        "detail": "Primary Groq Free Tier active",
+        "itemCount": 1,
+        "latencyMs": 0
+      },
+      {
+        "ok": true,
+        "kind": "telegram_channel",
+        "name": "Public Channel · @tseries",
+        "detail": "T-Series · 20 live posts readable",
+        "itemCount": 20,
+        "latencyMs": 557
+      },
+      {
+        "ok": false,
+        "kind": "telegram_channel",
+        "name": "Public Channel · @Marvel_Studios_News",
+        "detail": "@Marvel_Studios_News is either private, does not exist, or has public web preview disabled.",
+        "itemCount": 0,
+        "latencyMs": 975
+      },
+      {
+        "ok": false,
+        "kind": "telegram_channel",
+        "name": "Public Channel · @hollywoodmoviesnews",
+        "detail": "@hollywoodmoviesnews is either private, does not exist, or has public web preview disabled.",
+        "itemCount": 0,
+        "latencyMs": 1301
+      }
+    ],
+    "operations": {
+      "mode": "approval",
+      "pendingDrafts": 0,
+      "skippedDrafts": 0,
+      "publishedDrafts": 0,
+      "spamBlockedCount": 0,
+      "aiCallsSavedCount": 0,
+      "scoutIntervalHours": 1,
+      "totalScheduleSlots": 4,
+      "activeScheduleSlots": 4,
+      "watchedChannelsCount": 3
+    },
+    "generatedAt": "2026-12-13T12:04:39.772Z",
+    "summaryEngine": "Deterministic Audit",
+    "executiveSummary": "Audit complete. 2 action item(s) mile hain: [Public Channel · @Marvel_Studios_News] @Marvel_Studios_News is either private, does not exist, or has public web preview disabled. | [Public Channel · @hollywoodmoviesnews] @hollywoodmoviesnews is either private, does not exist, or has public web preview disabled."
+  }
+}

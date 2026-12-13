@@ -9,6 +9,13 @@ import {
   type TelegramMessagePayload,
 } from './bossPmStudio.ts';
 import {
+  buildOfficialFlimfyBoxButtons,
+  cleanOneLineHinglishHook,
+  FLIMFYBOX_CHANNEL_URL,
+  formatCinemaMinimalHtml,
+} from './cinemaMinimal.ts';
+import { lookupRichMovieInFlimfyBoxDb } from './dostGrounding.ts';
+import {
   getRecentMovieRecs7d,
   getTodayIstDate,
   getTopMissingMovies,
@@ -123,12 +130,16 @@ async function tgSendPhotoBuffer(params: {
   buffer: Buffer;
   filename: string;
   caption: string;
+  parseMode?: 'HTML';
   replyMarkup?: Record<string, unknown>;
 }): Promise<{ ok: boolean; messageId?: number; description?: string }> {
   try {
     const form = new FormData();
     form.append('chat_id', params.chatId);
     form.append('caption', params.caption.slice(0, 1024));
+    if (params.parseMode) {
+      form.append('parse_mode', params.parseMode);
+    }
     if (params.replyMarkup) {
       form.append('reply_markup', JSON.stringify(params.replyMarkup));
     }
@@ -152,27 +163,41 @@ async function tgSendPhotoBuffer(params: {
   }
 }
 
-async function fetchSafeImageBuffer(url: string | undefined): Promise<{ buffer: Buffer; ext: string } | null> {
-  if (!url || !url.startsWith('https://')) return null;
+function isPublicHttpsImageUrl(url: string | undefined): boolean {
+  if (!url || !url.startsWith('https://')) return false;
   try {
     const parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
-    // Allowlist trusted poster/backdrop CDNs only (prevent SSRF)
-    const allowedHost =
-      host === 'image.tmdb.org' ||
-      host.endsWith('.ytimg.com') ||
-      host === 'i.ytimg.com' ||
-      host.endsWith('.googleusercontent.com') ||
-      host.endsWith('.telesco.pe');
-    if (!allowedHost) return null;
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-    const res = await fetch(url, {
+async function fetchSafeImageBuffer(url: string | undefined): Promise<{ buffer: Buffer; ext: string } | null> {
+  if (!isPublicHttpsImageUrl(url)) return null;
+  try {
+    const res = await fetch(url!, {
       headers: { 'User-Agent': 'FlimfyBoxBot/1.0' },
       signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) return null;
     const arr = await res.arrayBuffer();
-    if (arr.byteLength < 1000 || arr.byteLength > 8 * 1024 * 1024) return null;
+    if (arr.byteLength < 800 || arr.byteLength > 8 * 1024 * 1024) return null;
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     const ext = ct.includes('png') ? 'png' : 'jpg';
     return { buffer: Buffer.from(arr), ext };
@@ -254,10 +279,14 @@ async function sendDraftVisualOrText(params: {
   draft: DraftItem;
   caption: string;
   backdropUrl?: string;
+  parseMode?: 'HTML';
   replyMarkup?: Record<string, unknown>;
 }): Promise<{ ok: boolean; messageId?: number; description?: string }> {
-  // 1. Prefer saved rendered PNG poster if present
-  const savedPng = loadDraftPosterPng(params.draft.id);
+  const isDbSpotlight = params.draft.brainAction === 'SPOTLIGHT_DB_MOVIE';
+  const parseMode = params.parseMode ?? params.draft.captionParseMode;
+
+  // 1. For non-DB drafts (or if DB movie lacks posterUrl), prefer saved rendered PNG poster if present
+  const savedPng = !isDbSpotlight ? loadDraftPosterPng(params.draft.id) : null;
   if (savedPng) {
     const sent = await tgSendPhotoBuffer({
       token: params.token,
@@ -265,12 +294,13 @@ async function sendDraftVisualOrText(params: {
       buffer: savedPng,
       filename: `flimfybox-${params.draft.id}.png`,
       caption: params.caption,
+      parseMode,
       replyMarkup: params.replyMarkup,
     });
     if (sent.ok) return sent;
   }
 
-  // 2. Otherwise use verified DB poster / TMDB / YouTube backdrop photo if available
+  // 2. Use clean original DB poster_url / TMDB / YouTube backdrop photo directly (NO square canvas padding!)
   const imgUrl = params.backdropUrl || params.draft.posterUrl || draftBackdropCache.get(params.draft.id);
   if (imgUrl) {
     const fetched = await fetchSafeImageBuffer(imgUrl);
@@ -278,11 +308,14 @@ async function sendDraftVisualOrText(params: {
       const form = new FormData();
       form.append('chat_id', params.chatId);
       form.append('caption', params.caption.slice(0, 1024));
+      if (parseMode) {
+        form.append('parse_mode', parseMode);
+      }
       if (params.replyMarkup) {
         form.append('reply_markup', JSON.stringify(params.replyMarkup));
       }
       const mime = fetched.ext === 'png' ? 'image/png' : 'image/jpeg';
-      form.append('photo', new Blob([new Uint8Array(fetched.buffer)], { type: mime }), `backdrop.${fetched.ext}`);
+      form.append('photo', new Blob([new Uint8Array(fetched.buffer)], { type: mime }), `poster.${fetched.ext}`);
       try {
         const res = await fetch(`https://api.telegram.org/bot${params.token}/sendPhoto`, {
           method: 'POST',
@@ -294,7 +327,20 @@ async function sendDraftVisualOrText(params: {
           return { ok: true, messageId: parsed.result?.message_id };
         }
       } catch {
-        // Fall through cleanly to sendMessage
+        // Fall through to direct URL or sendMessage
+      }
+    }
+
+    if (isPublicHttpsImageUrl(imgUrl)) {
+      const direct = await tgJson(params.token, 'sendPhoto', {
+        chat_id: params.chatId,
+        photo: imgUrl,
+        caption: params.caption.slice(0, 1024),
+        ...(parseMode ? { parse_mode: parseMode } : {}),
+        ...(params.replyMarkup ? { reply_markup: params.replyMarkup } : {}),
+      });
+      if (direct.ok) {
+        return { ok: true, messageId: Number(direct.result?.message_id || 0) || undefined };
       }
     }
   }
@@ -304,6 +350,7 @@ async function sendDraftVisualOrText(params: {
     chat_id: params.chatId,
     text: params.caption.slice(0, 4096),
     disable_web_page_preview: false,
+    ...(parseMode ? { parse_mode: parseMode } : {}),
     ...(params.replyMarkup ? { reply_markup: params.replyMarkup } : {}),
   });
   return {
@@ -324,10 +371,13 @@ async function publishDraftAutonomousToChannel(params: {
     return { delivered: false, pollDelivered: false, bridgeSent: false, error: 'TELEGRAM_CHANNEL_ID not configured.' };
   }
 
+  const isDbSpotlight = params.draft.brainAction === 'SPOTLIGHT_DB_MOVIE';
   const replyMarkup =
-    params.draft.downloadUrl && params.draft.downloadLabel
-      ? { inline_keyboard: [[{ text: params.draft.downloadLabel, url: params.draft.downloadUrl }]] }
-      : undefined;
+    isDbSpotlight && params.draft.downloadUrl
+      ? buildOfficialFlimfyBoxButtons(params.draft.downloadUrl)
+      : params.draft.downloadUrl && params.draft.downloadLabel
+        ? { inline_keyboard: [[{ text: params.draft.downloadLabel, url: params.draft.downloadUrl }]] }
+        : undefined;
 
   const sent = await sendDraftVisualOrText({
     token: params.token,
@@ -335,6 +385,7 @@ async function publishDraftAutonomousToChannel(params: {
     draft: params.draft,
     caption: buildAutonomousChannelCaption(params.draft),
     backdropUrl: params.backdropUrl || params.draft.posterUrl,
+    parseMode: isDbSpotlight ? 'HTML' : params.draft.captionParseMode,
     replyMarkup,
   });
 
@@ -880,6 +931,58 @@ async function handleQueueApprovalCallback(params: {
       text: 'Regenerating fresher Hinglish draft...',
     });
     try {
+      const isDbSpotlight = item.brainAction === 'SPOTLIGHT_DB_MOVIE';
+      if (isDbSpotlight) {
+        const movie = await lookupRichMovieInFlimfyBoxDb(item.sourceTitle);
+        const fresh = await generateCreativeDraft({
+          topicTitle: item.sourceTitle,
+          sourceLabel: 'FlimfyBox DB',
+          contextSummary: `Write a fresh 1-line Hinglish hook for "${item.sourceTitle}"`,
+          hypeStage: 'post_release',
+          bossDirection:
+            'Write ONE punchy human 1-line Hinglish movie hook (max 12-16 words, ZERO em-dashes, ZERO markdown, ZERO URLs).',
+          brandName: state.brandName,
+          channelHandle: state.channelHandle,
+        });
+        const hook = cleanOneLineHinglishHook(fresh.caption, item.sourceTitle);
+        item.caption = formatCinemaMinimalHtml(
+          movie || { id: item.id, title: item.sourceTitle },
+          hook
+        );
+        item.captionParseMode = 'HTML';
+        if (movie?.posterUrl) item.posterUrl = movie.posterUrl;
+        if (movie?.watchUrl) item.downloadUrl = movie.watchUrl;
+        item.engineUsed = fresh.engineUsed;
+        state.queue[idx] = item;
+        saveWorkspace(state);
+
+        if (params.chatId) {
+          await sendDraftVisualOrText({
+            token: params.token,
+            chatId: String(params.chatId),
+            draft: item,
+            caption: item.caption,
+            parseMode: 'HTML',
+            replyMarkup: {
+              inline_keyboard: [
+                ...(item.downloadUrl
+                  ? [
+                      [{ text: '📤 Click Here To Download 📤', url: item.downloadUrl }],
+                      [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
+                    ]
+                  : []),
+                [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${item.id}` }],
+                [
+                  { text: '🔄 Regenerate', callback_data: `regen:${item.id}` },
+                  { text: '❌ Skip', callback_data: `skip:${item.id}` },
+                ],
+              ],
+            },
+          });
+        }
+        return;
+      }
+
       const fresh = await generateCreativeDraft({
         topicTitle: item.sourceTitle,
         sourceLabel: item.sourceLabel,

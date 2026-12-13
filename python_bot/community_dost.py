@@ -506,7 +506,65 @@ def _resolve_poster_url(raw_poster: Any) -> str:
     return ""
 
 
-def _normalize_rich_movie_row(row: dict[str, Any]) -> dict[str, str] | None:
+DEFAULT_MOVIE_QUALITIES = ["1080p", "720p", "480p"]
+_QUALITY_ORDER = ["4K", "2160p", "1440p", "1080p", "720p", "480p", "360p"]
+
+
+def _normalize_qualities(raw_values: list[Any] | None) -> list[str]:
+    if not raw_values:
+        return list(DEFAULT_MOVIE_QUALITIES)
+    found: set[str] = set()
+    for raw in raw_values:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        matches = re.findall(r"\b(4k|2160p|1440p|1080p|720p|480p|360p)\b", s, flags=re.I)
+        if matches:
+            for m in matches:
+                found.add("4K" if m.lower() == "4k" else m.lower())
+        elif re.fullmatch(r"\d{3,4}p", s, flags=re.I):
+            found.add(s.lower())
+    if not found:
+        return list(DEFAULT_MOVIE_QUALITIES)
+    return sorted(
+        found,
+        key=lambda q: _QUALITY_ORDER.index(q) if q in _QUALITY_ORDER else 99,
+    )
+
+
+def _fetch_pg_movie_qualities(cur: Any, movie_id: str) -> list[str]:
+    try:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'movie_files'"
+        )
+        mf_cols = [str(r["column_name"]).lower() for r in cur.fetchall()]
+        if not mf_cols:
+            return list(DEFAULT_MOVIE_QUALITIES)
+        fk_col = next((c for c in mf_cols if c in ("movie_id", "movieid", "movies_id")), "")
+        q_cols = [
+            c for c in ("quality", "resolution", "label", "file_name", "filename", "title", "name", "caption")
+            if c in mf_cols
+        ]
+        if not fk_col or not q_cols:
+            return list(DEFAULT_MOVIE_QUALITIES)
+        sel = ", ".join(f'"{c}"' for c in q_cols)
+        cur.execute(
+            f'SELECT {sel} FROM movie_files WHERE "{fk_col}"::text = %s',
+            (str(movie_id),),
+        )
+        raw_vals: list[Any] = []
+        for row in cur.fetchall():
+            for col in q_cols:
+                val = row.get(col)
+                if val is not None and str(val).strip():
+                    raw_vals.append(str(val).strip())
+        return _normalize_qualities(raw_vals)
+    except Exception:
+        return list(DEFAULT_MOVIE_QUALITIES)
+
+
+def _normalize_rich_movie_row(row: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(row, dict) or not _is_safe_standard_row(row):
         return None
     title = str(row.get("title") or row.get("name") or row.get("movie_name") or "").strip()
@@ -531,6 +589,14 @@ def _normalize_rich_movie_row(row: dict[str, Any]) -> dict[str, str] | None:
         if m_yr:
             year_raw = m_yr.group(0)
 
+    raw_q = row.get("qualities")
+    if isinstance(raw_q, list):
+        qualities = _normalize_qualities(raw_q)
+    elif row.get("quality"):
+        qualities = _normalize_qualities([row.get("quality")])
+    else:
+        qualities = list(DEFAULT_MOVIE_QUALITIES)
+
     return {
         "id": movie_id,
         "title": title[:120],
@@ -540,12 +606,13 @@ def _normalize_rich_movie_row(row: dict[str, Any]) -> dict[str, str] | None:
         "language": str(row.get("language") or row.get("lang") or row.get("original_language") or "")[:40].strip(),
         "overview": str(row.get("overview") or row.get("description") or "")[:240].strip(),
         "poster_url": _resolve_poster_url(poster_raw),
+        "qualities": qualities,
         "watch_url": build_flimfybox_watch_url(movie_id),
         "content_tier": str(row.get("content_tier") or "standard").strip().lower(),
     }
 
 
-async def lookup_movie_in_flimfybox_db(title_query: str) -> dict[str, str] | None:
+async def lookup_movie_in_flimfybox_db(title_query: str) -> dict[str, Any] | None:
     """Rich read-only lookup for Admin PM Boss Chat strictly against movies where content_tier = 'standard'."""
     clean_q = re.sub(r"\s+", " ", (title_query or "").strip())
     if not clean_q:
@@ -606,6 +673,7 @@ async def lookup_movie_in_flimfybox_db(title_query: str) -> dict[str, str] | Non
                             for row in rows:
                                 item = _normalize_rich_movie_row(dict(row))
                                 if item:
+                                    item["qualities"] = _fetch_pg_movie_qualities(cur, item["id"])
                                     return item
             finally:
                 conn.close()

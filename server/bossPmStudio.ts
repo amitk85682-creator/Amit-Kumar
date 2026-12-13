@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { generateCreativeDraft } from './ai.ts';
+import {
+  buildOfficialFlimfyBoxButtons,
+  cleanOneLineHinglishHook,
+  FLIMFYBOX_CHANNEL_URL,
+  formatCinemaMinimalHtml,
+} from './cinemaMinimal.ts';
 import { lookupRichMovieInFlimfyBoxDb, type RichDbMovie } from './dostGrounding.ts';
 import { maybeSendGroupBridgeTeaser, recordMemory7d } from './memoryBridge.ts';
 import { loadWorkspace, saveWorkspace } from './store.ts';
@@ -20,6 +26,7 @@ export interface BossPmStudioPost {
   bossPrompt: string;
   headline: string;
   caption: string;
+  parseMode?: 'HTML';
   mediaType?: 'photo' | 'video' | 'animation' | 'document';
   mediaFileId?: string;
   mediaFilename?: string;
@@ -100,10 +107,11 @@ async function tgSendPhotoUrlOrBytes(params: {
   chatId: string;
   posterUrl?: string;
   caption: string;
+  parseMode?: 'HTML';
   replyMarkup?: Record<string, unknown>;
 }): Promise<{ ok: boolean; messageId?: number; description?: string }> {
   if (params.posterUrl && /^https?:\/\//i.test(params.posterUrl)) {
-    // Download image bytes cleanly first so Telegram never fails on slow third-party hosts
+    // Download raw original poster bytes cleanly first so Telegram never fails on slow third-party hosts
     try {
       const imgRes = await fetch(params.posterUrl, {
         headers: { 'User-Agent': 'FlimfyBoxBot/1.0' },
@@ -117,6 +125,9 @@ async function tgSendPhotoUrlOrBytes(params: {
           const form = new FormData();
           form.append('chat_id', params.chatId);
           form.append('caption', params.caption.slice(0, 1024));
+          if (params.parseMode) {
+            form.append('parse_mode', params.parseMode);
+          }
           if (params.replyMarkup) {
             form.append('reply_markup', JSON.stringify(params.replyMarkup));
           }
@@ -144,7 +155,8 @@ async function tgSendPhotoUrlOrBytes(params: {
       chat_id: params.chatId,
       photo: params.posterUrl,
       caption: params.caption.slice(0, 1024),
-      reply_markup: params.replyMarkup,
+      ...(params.parseMode ? { parse_mode: params.parseMode } : {}),
+      ...(params.replyMarkup ? { reply_markup: params.replyMarkup } : {}),
     });
     if (direct.ok) {
       return { ok: true, messageId: Number(direct.result?.message_id || 0) || undefined };
@@ -154,7 +166,8 @@ async function tgSendPhotoUrlOrBytes(params: {
   const msgRes = await tgApi(params.token, 'sendMessage', {
     chat_id: params.chatId,
     text: params.caption.slice(0, 4096),
-    reply_markup: params.replyMarkup,
+    ...(params.parseMode ? { parse_mode: params.parseMode } : {}),
+    ...(params.replyMarkup ? { reply_markup: params.replyMarkup } : {}),
   });
   return {
     ok: msgRes.ok,
@@ -177,31 +190,21 @@ function buildStudioKeyboard(postId: string, rewriteLabel: string, allowRewrite 
   return { inline_keyboard: [row1, row2] };
 }
 
-function formatCleanRating(raw?: string): string {
-  if (!raw) return '';
-  const num = Number(raw);
-  if (Number.isFinite(num) && num > 0 && num <= 10) {
-    return `${num.toFixed(1)}/10`;
-  }
-  return raw;
-}
-
-function formatDbMovieCaption(movie: RichDbMovie, hypeCaption: string): string {
-  const header = `🎬 ${movie.title}${movie.year ? ` (${movie.year})` : ''}`;
-  const cleanRating = formatCleanRating(movie.rating);
-  const badges = [
-    cleanRating ? `⭐ ${cleanRating}` : '',
-    movie.genre || '',
-    movie.language || '',
-  ].filter(Boolean);
-  const lines = [header];
-  if (badges.length > 0) {
-    lines.push(badges.join(' · '));
-  }
-  if (hypeCaption) {
-    lines.push('', hypeCaption);
-  }
-  return lines.join('\n').slice(0, 1024);
+function buildDbMoviePreviewKeyboard(postId: string, watchUrl: string) {
+  return {
+    inline_keyboard: [
+      [{ text: '📤 Click Here To Download 📤', url: watchUrl }],
+      [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
+      [
+        { text: '📢 Post to Channel', callback_data: `boss_post:channel:${postId}` },
+        { text: '💬 Post to Group', callback_data: `boss_post:group:${postId}` },
+      ],
+      [
+        { text: '🔄 Rewrite', callback_data: `boss_post:rewrite:${postId}` },
+        { text: '❌ Cancel', callback_data: `boss_post:cancel:${postId}` },
+      ],
+    ],
+  };
 }
 
 function extractDbMovieTitle(text: string): string {
@@ -228,9 +231,11 @@ async function sendBossStudioPost(params: {
   const caption = params.captionOverride ?? params.post.caption;
   const markup =
     params.replyMarkup ??
-    (params.post.downloadUrl && params.post.downloadLabel
-      ? { inline_keyboard: [[{ text: params.post.downloadLabel, url: params.post.downloadUrl }]] }
-      : undefined);
+    (params.post.kind === 'db_movie' && params.post.downloadUrl
+      ? buildOfficialFlimfyBoxButtons(params.post.downloadUrl)
+      : params.post.downloadUrl && params.post.downloadLabel
+        ? { inline_keyboard: [[{ text: params.post.downloadLabel, url: params.post.downloadUrl }]] }
+        : undefined);
 
   if (params.post.kind === 'media' && params.post.mediaFileId) {
     const methodMap = {
@@ -244,6 +249,7 @@ async function sendBossStudioPost(params: {
       chat_id: params.chatId,
       [spec.field]: params.post.mediaFileId,
       caption: caption.slice(0, 1024),
+      ...(params.post.parseMode ? { parse_mode: params.post.parseMode } : {}),
       ...(markup ? { reply_markup: markup } : {}),
     });
     return {
@@ -259,6 +265,7 @@ async function sendBossStudioPost(params: {
       chatId: params.chatId,
       posterUrl: params.post.posterUrl,
       caption,
+      parseMode: params.post.parseMode ?? 'HTML',
       replyMarkup: markup,
     });
   }
@@ -266,6 +273,7 @@ async function sendBossStudioPost(params: {
   const res = await tgApi(params.token, 'sendMessage', {
     chat_id: params.chatId,
     text: caption.slice(0, 4096),
+    ...(params.post.parseMode ? { parse_mode: params.post.parseMode } : {}),
     ...(markup ? { reply_markup: markup } : {}),
   });
   return {
@@ -406,12 +414,13 @@ export async function handleBossPmTextMessage(params: {
       contextSummary: metaContext,
       hypeStage: 'post_release',
       bossDirection:
-        'Write an ultra-short punchy human Hinglish hype caption (1-2 lines, max 20 words, max 1 emoji) so fans immediately click the download button below. Never mention AI or put URLs.',
+        'Write ONE punchy human Hinglish 1-line movie hook (max 12-16 words, ZERO em-dashes, ZERO markdown, ZERO URLs, no quotes) to sit inside the Cinema Minimal quote block.',
       brandName: state.brandName,
       channelHandle: state.channelHandle,
     });
 
-    const fullCaption = formatDbMovieCaption(movie, draft.caption);
+    const hook = cleanOneLineHinglishHook(draft.caption, movie.title);
+    const fullCaption = formatCinemaMinimalHtml(movie, hook);
     const postId = crypto.randomBytes(5).toString('hex');
     const post: BossPmStudioPost = {
       postId,
@@ -420,6 +429,7 @@ export async function handleBossPmTextMessage(params: {
       bossPrompt: promptText,
       headline: movie.title,
       caption: fullCaption,
+      parseMode: 'HTML',
       posterUrl: movie.posterUrl,
       downloadLabel: '📤 Click Here To Download 📤',
       downloadUrl: movie.watchUrl,
@@ -428,13 +438,12 @@ export async function handleBossPmTextMessage(params: {
     store.posts[postId] = post;
     saveStudioStore(store);
 
-    const previewCaption = `${fullCaption}\n\nButton attached on post:\n[${post.downloadLabel}]`;
     const sent = await sendBossStudioPost({
       token: params.token,
       chatId: params.chatId,
       post,
-      captionOverride: previewCaption,
-      replyMarkup: buildStudioKeyboard(postId, '🔄 Rewrite', true),
+      captionOverride: fullCaption,
+      replyMarkup: buildDbMoviePreviewKeyboard(postId, movie.watchUrl),
     });
 
     return {
@@ -447,6 +456,7 @@ export async function handleBossPmTextMessage(params: {
           title: movie.title,
           year: movie.year,
           rating: movie.rating,
+          qualities: movie.qualities,
           posterUrl: movie.posterUrl,
           watchUrl: movie.watchUrl,
         },
@@ -732,34 +742,36 @@ export async function handleBossPmStudioCallback(params: {
       contextSummary: `Previous caption: "${post.caption}". Context: ${post.bossPrompt}`,
       hypeStage: 'standard',
       bossDirection:
-        'Rewrite much punchier & funnier in 1-2 ultra-short simple Hinglish lines (max 20 words, max 1 emoji). Never mention AI.',
+        post.kind === 'db_movie'
+          ? 'Write a DIFFERENT punchy human 1-line Hinglish movie hook (max 12-16 words, ZERO em-dashes, ZERO markdown, ZERO URLs). Never mention AI.'
+          : 'Rewrite much punchier & funnier in 1-2 ultra-short simple Hinglish lines (max 20 words, max 1 emoji). Never mention AI.',
       brandName: state.brandName,
       channelHandle: state.channelHandle,
     });
 
     if (post.kind === 'db_movie' && post.movie) {
-      post.caption = formatDbMovieCaption(post.movie, fresh.caption);
+      const freshHook = cleanOneLineHinglishHook(fresh.caption, post.movie.title);
+      post.caption = formatCinemaMinimalHtml(post.movie, freshHook);
+      post.parseMode = 'HTML';
     } else {
       post.caption = fresh.caption;
     }
     store.posts[postId] = post;
     saveStudioStore(store);
 
-    const previewCaption =
-      post.kind === 'db_movie' && post.downloadLabel
-        ? `${post.caption}\n\nButton attached on post:\n[${post.downloadLabel}]`
-        : post.caption;
-
     await sendBossStudioPost({
       token: params.token,
       chatId: String(params.chatId || params.adminId),
       post,
-      captionOverride: previewCaption,
-      replyMarkup: buildStudioKeyboard(
-        postId,
-        post.kind === 'db_movie' ? '🔄 Rewrite' : '🔄 Rewrite Funnier',
-        true
-      ),
+      captionOverride: post.caption,
+      replyMarkup:
+        post.kind === 'db_movie' && post.downloadUrl
+          ? buildDbMoviePreviewKeyboard(postId, post.downloadUrl)
+          : buildStudioKeyboard(
+              postId,
+              post.kind === 'db_movie' ? '🔄 Rewrite' : '🔄 Rewrite Funnier',
+              true
+            ),
     });
     return true;
   }

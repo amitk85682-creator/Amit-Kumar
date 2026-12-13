@@ -27,6 +27,13 @@ import {
   recordMissingMovieRequest,
 } from './server/memoryBridge.ts';
 import { runExecutiveBrainCycle } from './server/executiveBrain.ts';
+import {
+  buildOfficialFlimfyBoxButtons,
+  cleanOneLineHinglishHook,
+  FLIMFYBOX_CHANNEL_URL,
+  formatCinemaMinimalHtml,
+} from './server/cinemaMinimal.ts';
+import { lookupRichMovieInFlimfyBoxDb } from './server/dostGrounding.ts';
 import { handleBossPmTextMessage } from './server/bossPmStudio.ts';
 import {
   getAutonomousBotStatus,
@@ -124,22 +131,69 @@ function buildChannelPhotoCaption(draft: DraftItem): string {
   return raw.length > 1024 ? `${raw.slice(0, 1023)}…` : raw;
 }
 
+async function fetchOriginalPosterBuffer(
+  posterUrl: string | undefined
+): Promise<{ buffer: Buffer; mime: string; ext: string } | null> {
+  if (!posterUrl || !posterUrl.startsWith('https://')) return null;
+  try {
+    const parsed = new URL(posterUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return null;
+    }
+    const res = await fetch(posterUrl, {
+      headers: { 'User-Agent': 'FlimfyBoxBot/1.0' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength < 800 || arr.byteLength > 8 * 1024 * 1024) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const isPng = ct.includes('png');
+    return {
+      buffer: Buffer.from(arr),
+      mime: isPng ? 'image/png' : 'image/jpeg',
+      ext: isPng ? 'png' : 'jpg',
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function telegramSendPhotoMultipart(params: {
   token: string;
   chatId: string;
   posterBuffer: Buffer;
   filename: string;
+  mimeType?: string;
   caption: string;
+  parseMode?: 'HTML';
   replyMarkup?: Record<string, unknown>;
 }): Promise<{ messageId?: number }> {
   const form = new FormData();
   form.append('chat_id', params.chatId);
   form.append('caption', params.caption.slice(0, 1024));
+  if (params.parseMode) {
+    form.append('parse_mode', params.parseMode);
+  }
   if (params.replyMarkup) {
     form.append('reply_markup', JSON.stringify(params.replyMarkup));
   }
-  const pngBlob = new Blob([new Uint8Array(params.posterBuffer)], { type: 'image/png' });
-  form.append('photo', pngBlob, params.filename);
+  const imgBlob = new Blob([new Uint8Array(params.posterBuffer)], {
+    type: params.mimeType || 'image/png',
+  });
+  form.append('photo', imgBlob, params.filename);
 
   const res = await fetch(`https://api.telegram.org/bot${params.token}/sendPhoto`, {
     method: 'POST',
@@ -154,14 +208,52 @@ async function telegramSendPhotoMultipart(params: {
   return { messageId: data.result?.message_id };
 }
 
-async function sendDraftToAdminPmForApproval(draft: DraftItem, posterBuffer: Buffer): Promise<boolean> {
+async function telegramSendPhotoUrl(params: {
+  token: string;
+  chatId: string;
+  photoUrl: string;
+  caption: string;
+  parseMode?: 'HTML';
+  replyMarkup?: Record<string, unknown>;
+}): Promise<{ messageId?: number }> {
+  const res = await fetch(`https://api.telegram.org/bot${params.token}/sendPhoto`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: params.chatId,
+      photo: params.photoUrl,
+      caption: params.caption.slice(0, 1024),
+      ...(params.parseMode ? { parse_mode: params.parseMode } : {}),
+      ...(params.replyMarkup ? { reply_markup: params.replyMarkup } : {}),
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Telegram sendPhoto (URL) failed: ${errText}`);
+  }
+  const data = (await res.json()) as { result?: { message_id?: number } };
+  return { messageId: data.result?.message_id };
+}
+
+async function sendDraftToAdminPmForApproval(draft: DraftItem, posterBuffer: Buffer | null): Promise<boolean> {
   assertVerifiedLiveDraft(draft);
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
   const adminId = process.env.TELEGRAM_ADMIN_ID?.trim();
   if (!token || !adminId) return false;
 
+  const isDbSpotlight = draft.brainAction === 'SPOTLIGHT_DB_MOVIE';
+  const parseMode = isDbSpotlight ? 'HTML' : draft.captionParseMode;
+  const caption = isDbSpotlight ? draft.caption.slice(0, 1024) : buildAdminPmCaption(draft);
+
   const replyMarkup = {
     inline_keyboard: [
+      ...(isDbSpotlight && draft.downloadUrl
+        ? [
+            [{ text: '📤 Click Here To Download 📤', url: draft.downloadUrl }],
+            [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
+          ]
+        : []),
       [
         {
           text: '✅ Approve & Post to Channel',
@@ -175,12 +267,41 @@ async function sendDraftToAdminPmForApproval(draft: DraftItem, posterBuffer: Buf
     ],
   };
 
+  if (isDbSpotlight && draft.posterUrl) {
+    const orig = await fetchOriginalPosterBuffer(draft.posterUrl);
+    if (orig) {
+      await telegramSendPhotoMultipart({
+        token,
+        chatId: adminId,
+        posterBuffer: orig.buffer,
+        filename: `poster-${draft.id}.${orig.ext}`,
+        mimeType: orig.mime,
+        caption,
+        parseMode,
+        replyMarkup,
+      });
+      return true;
+    }
+    await telegramSendPhotoUrl({
+      token,
+      chatId: adminId,
+      photoUrl: draft.posterUrl,
+      caption,
+      parseMode,
+      replyMarkup,
+    });
+    return true;
+  }
+
+  if (!posterBuffer) return false;
+
   await telegramSendPhotoMultipart({
     token,
     chatId: adminId,
     posterBuffer,
     filename: `flimfybox-${draft.id}.png`,
-    caption: buildAdminPmCaption(draft),
+    caption,
+    parseMode,
     replyMarkup,
   });
   return true;
@@ -249,7 +370,7 @@ async function telegramSendPollSafe(params: {
 
 async function publishDraftWithPhotoToChannel(
   draft: DraftItem,
-  posterBuffer: Buffer
+  posterBuffer: Buffer | null
 ): Promise<{ delivered: boolean; photoMessageId?: number; pollDelivered?: boolean; pollError?: string }> {
   assertVerifiedLiveDraft(draft);
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
@@ -258,20 +379,58 @@ async function publishDraftWithPhotoToChannel(
     return { delivered: false };
   }
 
+  const isDbSpotlight = draft.brainAction === 'SPOTLIGHT_DB_MOVIE';
+  const parseMode = isDbSpotlight ? 'HTML' : draft.captionParseMode;
+  const caption = isDbSpotlight ? draft.caption.slice(0, 1024) : buildChannelPhotoCaption(draft);
   const replyMarkup =
-    draft.downloadUrl && draft.downloadLabel
-      ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
-      : undefined;
+    isDbSpotlight && draft.downloadUrl
+      ? buildOfficialFlimfyBoxButtons(draft.downloadUrl)
+      : draft.downloadUrl && draft.downloadLabel
+        ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
+        : undefined;
 
-  // Strictly ALWAYS send WITH the generated poster image via sendPhoto (never text-only)
-  const { messageId } = await telegramSendPhotoMultipart({
-    token,
-    chatId: channelId,
-    posterBuffer,
-    filename: `flimfybox-${draft.id}.png`,
-    caption: draft.brainAction === 'SPOTLIGHT_DB_MOVIE' ? draft.caption.slice(0, 1024) : buildChannelPhotoCaption(draft),
-    replyMarkup,
-  });
+  let messageId: number | undefined;
+  if (isDbSpotlight && draft.posterUrl) {
+    // Send the movie's clean original poster_url directly (NO square blurred padding!)
+    const orig = await fetchOriginalPosterBuffer(draft.posterUrl);
+    if (orig) {
+      const sent = await telegramSendPhotoMultipart({
+        token,
+        chatId: channelId,
+        posterBuffer: orig.buffer,
+        filename: `poster-${draft.id}.${orig.ext}`,
+        mimeType: orig.mime,
+        caption,
+        parseMode,
+        replyMarkup,
+      });
+      messageId = sent.messageId;
+    } else {
+      const sent = await telegramSendPhotoUrl({
+        token,
+        chatId: channelId,
+        photoUrl: draft.posterUrl,
+        caption,
+        parseMode,
+        replyMarkup,
+      });
+      messageId = sent.messageId;
+    }
+  } else {
+    if (!posterBuffer) {
+      throw new Error('Poster PNG image is required before publishing to Telegram channel.');
+    }
+    const sent = await telegramSendPhotoMultipart({
+      token,
+      chatId: channelId,
+      posterBuffer,
+      filename: `flimfybox-${draft.id}.png`,
+      caption,
+      parseMode,
+      replyMarkup,
+    });
+    messageId = sent.messageId;
+  }
 
   // Send poll right after as a reply/follow-up (non-fatal if poll fails so photo never double-posts!)
   let pollDelivered = false;
@@ -1082,20 +1241,25 @@ async function startServer() {
 
       if (action === 'approve') {
         assertVerifiedLiveDraft(item);
+        const isDbSpotlightWithOriginalPoster = Boolean(
+          item.brainAction === 'SPOTLIGHT_DB_MOVIE' && item.posterUrl
+        );
 
         let posterBuffer: Buffer | null = null;
-        if (typeof posterPngBase64 === 'string' && posterPngBase64.trim()) {
-          posterBuffer = saveDraftPosterPng(item.id, posterPngBase64);
-          item.posterSaved = true;
-        } else {
-          posterBuffer = loadDraftPosterPng(item.id);
-        }
+        if (!isDbSpotlightWithOriginalPoster) {
+          if (typeof posterPngBase64 === 'string' && posterPngBase64.trim()) {
+            posterBuffer = saveDraftPosterPng(item.id, posterPngBase64);
+            item.posterSaved = true;
+          } else {
+            posterBuffer = loadDraftPosterPng(item.id);
+          }
 
-        if (!posterBuffer) {
-          res.status(400).json({
-            error: 'Poster PNG image is required before publishing to Telegram channel (text-only publishing is blocked).',
-          });
-          return;
+          if (!posterBuffer) {
+            res.status(400).json({
+              error: 'Poster PNG image is required before publishing to Telegram channel (text-only publishing is blocked).',
+            });
+            return;
+          }
         }
 
         try {
@@ -1106,7 +1270,12 @@ async function startServer() {
           item.telegramPhotoMessageId = pub.photoMessageId;
 
           state.memory7d = recordMemory7d(state.memory7d, {
-            kind: item.sourceCategory === 'trailer' ? 'trailer' : 'news',
+            kind:
+              item.brainAction === 'SPOTLIGHT_DB_MOVIE'
+                ? 'movie_rec'
+                : item.sourceCategory === 'trailer'
+                  ? 'trailer'
+                  : 'news',
             topic: item.sourceTitle || item.headline,
             sourceUrl: item.sourceUrl,
           });
@@ -1121,7 +1290,8 @@ async function startServer() {
                 isHype:
                   item.hypeStage !== 'standard' ||
                   item.posterTheme === 'hype' ||
-                  item.posterTheme === 'festival',
+                  item.posterTheme === 'festival' ||
+                  item.brainAction === 'SPOTLIGHT_DB_MOVIE',
                 channelMessageId: pub.photoMessageId,
               });
             } catch {
@@ -1136,18 +1306,24 @@ async function startServer() {
         }
       } else if (action === 'send_admin_pm') {
         assertVerifiedLiveDraft(item);
-        const posterBuffer =
-          typeof posterPngBase64 === 'string' && posterPngBase64.trim()
+        const isDbSpotlightWithOriginalPoster = Boolean(
+          item.brainAction === 'SPOTLIGHT_DB_MOVIE' && item.posterUrl
+        );
+        const posterBuffer = isDbSpotlightWithOriginalPoster
+          ? null
+          : typeof posterPngBase64 === 'string' && posterPngBase64.trim()
             ? saveDraftPosterPng(item.id, posterPngBase64)
             : loadDraftPosterPng(item.id);
 
-        if (!posterBuffer) {
+        if (!isDbSpotlightWithOriginalPoster && !posterBuffer) {
           res.status(400).json({
             error: 'Poster PNG image is required before sending to Admin PM.',
           });
           return;
         }
-        item.posterSaved = true;
+        if (!isDbSpotlightWithOriginalPoster) {
+          item.posterSaved = true;
+        }
         const sent = await sendDraftToAdminPmForApproval(item, posterBuffer);
         if (!sent) {
           res.status(400).json({
@@ -1191,29 +1367,55 @@ async function startServer() {
         }
       } else if (action === 'regenerate') {
         assertVerifiedLiveDraft(item);
-        const fresh = await generateCreativeDraft({
-          topicTitle: item.sourceTitle,
-          sourceLabel: item.sourceLabel,
-          contextSummary: `Verified live source: ${item.sourceUrl}. Previous headline was "${item.headline}". Create a noticeably fresher, punchier Hinglish take.`,
-          hypeStage: item.hypeStage,
-          bossDirection:
-            bossDirection ||
-            'Make it ultra-short (1-2 simple lines, under 20 words) with a fresh blunt 2-3 option poll and zero emojis on poll options.',
-          brandName: state.brandName,
-          channelHandle: state.channelHandle,
-        });
-        item.kicker = fresh.kicker;
-        item.headline = fresh.headline;
-        item.subline = fresh.subline;
-        item.caption = fresh.caption;
-        item.pollQuestion = fresh.pollQuestion;
-        item.pollOptions = fresh.pollOptions;
-        item.posterTheme = fresh.posterTheme;
-        item.backdropPreset = fresh.backdropPreset;
-        item.engineUsed = fresh.engineUsed;
-        item.status = 'pending';
-        item.posterSaved = false;
-        item.adminPmSent = false;
+        if (item.brainAction === 'SPOTLIGHT_DB_MOVIE') {
+          const movie = await lookupRichMovieInFlimfyBoxDb(item.sourceTitle);
+          const fresh = await generateCreativeDraft({
+            topicTitle: item.sourceTitle,
+            sourceLabel: 'FlimfyBox DB',
+            contextSummary: `Write a fresh 1-line Hinglish hook for "${item.sourceTitle}"`,
+            hypeStage: 'post_release',
+            bossDirection:
+              bossDirection ||
+              'Write ONE punchy human 1-line Hinglish movie hook (max 12-16 words, ZERO em-dashes, ZERO markdown, ZERO URLs).',
+            brandName: state.brandName,
+            channelHandle: state.channelHandle,
+          });
+          const hook = cleanOneLineHinglishHook(fresh.caption, item.sourceTitle);
+          item.caption = formatCinemaMinimalHtml(
+            movie || { id: item.id, title: item.sourceTitle },
+            hook
+          );
+          item.captionParseMode = 'HTML';
+          if (movie?.posterUrl) item.posterUrl = movie.posterUrl;
+          if (movie?.watchUrl) item.downloadUrl = movie.watchUrl;
+          item.engineUsed = fresh.engineUsed;
+          item.status = 'pending';
+          item.adminPmSent = false;
+        } else {
+          const fresh = await generateCreativeDraft({
+            topicTitle: item.sourceTitle,
+            sourceLabel: item.sourceLabel,
+            contextSummary: `Verified live source: ${item.sourceUrl}. Previous headline was "${item.headline}". Create a noticeably fresher, punchier Hinglish take.`,
+            hypeStage: item.hypeStage,
+            bossDirection:
+              bossDirection ||
+              'Make it ultra-short (1-2 simple lines, under 20 words) with a fresh blunt 2-3 option poll and zero emojis on poll options.',
+            brandName: state.brandName,
+            channelHandle: state.channelHandle,
+          });
+          item.kicker = fresh.kicker;
+          item.headline = fresh.headline;
+          item.subline = fresh.subline;
+          item.caption = fresh.caption;
+          item.pollQuestion = fresh.pollQuestion;
+          item.pollOptions = fresh.pollOptions;
+          item.posterTheme = fresh.posterTheme;
+          item.backdropPreset = fresh.backdropPreset;
+          item.engineUsed = fresh.engineUsed;
+          item.status = 'pending';
+          item.posterSaved = false;
+          item.adminPmSent = false;
+        }
       } else {
         res.status(400).json({ error: 'Invalid queue action.' });
         return;

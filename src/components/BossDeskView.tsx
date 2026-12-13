@@ -23,6 +23,17 @@ const BRAIN_ACTION_META: Record<BrainActionType, { label: string; tone: string }
   DO_NOTHING_WAIT: { label: 'Waited (No Spam)', tone: 'text-zinc-500' },
 };
 
+function formatPreviewCaptionText(caption: string, parseMode?: 'HTML'): string {
+  if (parseMode !== 'HTML') return caption;
+  return caption
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
 interface BossDeskViewProps {
   state: WorkspaceState;
   integrations: IntegrationStatus;
@@ -400,15 +411,26 @@ export function BossDeskView({
                   {/* Poster + Caption Split */}
                   <div className="mt-5 grid grid-cols-1 gap-6 md:grid-cols-12">
                     <div className="md:col-span-5">
-                      <PosterCanvas
-                        brandName={state.brandName}
-                        kicker={isEditing ? editForm.kicker : draft.kicker}
-                        headline={isEditing ? editForm.headline : draft.headline}
-                        subline={draft.subline}
-                        theme={draft.posterTheme}
-                        backdropPreset={draft.backdropPreset as BackdropPresetKey}
-                        showDownloadButton
-                      />
+                      {draft.brainAction === 'SPOTLIGHT_DB_MOVIE' && draft.posterUrl ? (
+                        <div className="overflow-hidden rounded-lg border border-zinc-200 bg-zinc-950">
+                          <img
+                            src={draft.posterUrl}
+                            alt={draft.headline}
+                            className="w-full h-auto object-cover"
+                            loading="lazy"
+                          />
+                        </div>
+                      ) : (
+                        <PosterCanvas
+                          brandName={state.brandName}
+                          kicker={isEditing ? editForm.kicker : draft.kicker}
+                          headline={isEditing ? editForm.headline : draft.headline}
+                          subline={draft.subline}
+                          theme={draft.posterTheme}
+                          backdropPreset={draft.backdropPreset as BackdropPresetKey}
+                          showDownloadButton
+                        />
+                      )}
                     </div>
 
                     <div className="flex flex-col justify-between space-y-5 md:col-span-7">
@@ -495,11 +517,11 @@ export function BossDeskView({
                           )}
 
                           <p className="whitespace-pre-line text-sm leading-relaxed text-zinc-700">
-                            {draft.caption}
+                            {formatPreviewCaptionText(draft.caption, draft.captionParseMode)}
                           </p>
 
                           {draft.downloadUrl && draft.downloadLabel && (
-                            <div className="pt-1">
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
                               <a
                                 href={draft.downloadUrl}
                                 target="_blank"
@@ -509,6 +531,17 @@ export function BossDeskView({
                                 {draft.downloadLabel}
                                 <ExternalLink className="h-3 w-3 text-zinc-400" />
                               </a>
+                              {draft.brainAction === 'SPOTLIGHT_DB_MOVIE' && (
+                                <a
+                                  href="https://t.me/FlimfyBoxx"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+                                >
+                                  Join Channel
+                                  <ExternalLink className="h-3 w-3 text-zinc-400" />
+                                </a>
+                              )}
                             </div>
                           )}
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Pool } from 'pg';
 import type { DostDownloadButton, ScoutSignal } from '../src/types.ts';
+import { DEFAULT_MOVIE_QUALITIES, normalizeQualities } from './cinemaMinimal.ts';
 
 export interface LiveFactItem {
   title: string;
@@ -58,7 +59,12 @@ const CONVERSATIONAL_MARKERS_RE =
 
 const EXPLICIT_TIER_RE = /(explicit|adult|nsfw|18\+|xxx|erotic)/i;
 
-let pgPoolCache: { url: string; pool: Pool; columns: string[] | null } | null = null;
+let pgPoolCache: {
+  url: string;
+  pool: Pool;
+  columns: string[] | null;
+  movieFilesColumns: string[] | null | undefined;
+} | null = null;
 
 function getReadOnlyPgPool(dbUrl: string): Pool {
   if (pgPoolCache && pgPoolCache.url === dbUrl) {
@@ -76,8 +82,68 @@ function getReadOnlyPgPool(dbUrl: string): Pool {
     options: '-c default_transaction_read_only=on',
     ssl: isLocal ? undefined : { rejectUnauthorized: false },
   });
-  pgPoolCache = { url: dbUrl, pool, columns: null };
+  pgPoolCache = { url: dbUrl, pool, columns: null, movieFilesColumns: undefined };
   return pool;
+}
+
+async function fetchMovieQualitiesMap(
+  pool: Pool,
+  dbUrl: string,
+  movieIds: string[]
+): Promise<Map<string, string[]>> {
+  const result = new Map<string, string[]>();
+  const cleanIds = Array.from(new Set(movieIds.map((id) => String(id || '').trim()).filter(Boolean)));
+  if (cleanIds.length === 0) return result;
+
+  try {
+    let mfCols = pgPoolCache && pgPoolCache.url === dbUrl ? pgPoolCache.movieFilesColumns : undefined;
+    if (mfCols === undefined) {
+      const colRes = await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'movie_files'`
+      );
+      mfCols = colRes.rows.map((r) => r.column_name.toLowerCase());
+      if (pgPoolCache && pgPoolCache.url === dbUrl) {
+        pgPoolCache.movieFilesColumns = mfCols;
+      }
+    }
+    if (!mfCols || mfCols.length === 0) return result;
+
+    const fkCol = mfCols.find((c) => c === 'movie_id' || c === 'movieid' || c === 'movies_id');
+    if (!fkCol) return result;
+
+    const qualityCols = ['quality', 'resolution', 'label', 'file_name', 'filename', 'title', 'name', 'caption'].filter(
+      (c) => mfCols!.includes(c)
+    );
+    if (qualityCols.length === 0) return result;
+
+    const selectCols = qualityCols.map((c) => `"${c}"`).join(', ');
+    const rowsRes = await pool.query<Record<string, unknown>>(
+      `SELECT "${fkCol}"::text AS __movie_id, ${selectCols} FROM movie_files WHERE "${fkCol}"::text = ANY($1::text[])`,
+      [cleanIds]
+    );
+
+    const rawByMovie = new Map<string, string[]>();
+    for (const row of rowsRes.rows) {
+      const mId = String(row.__movie_id ?? '').trim();
+      if (!mId) continue;
+      const bucket = rawByMovie.get(mId) || [];
+      for (const col of qualityCols) {
+        const v = row[col];
+        if (v !== undefined && v !== null && String(v).trim()) {
+          bucket.push(String(v).trim());
+        }
+      }
+      rawByMovie.set(mId, bucket);
+    }
+
+    for (const [mId, rawVals] of rawByMovie.entries()) {
+      result.set(mId, normalizeQualities(rawVals));
+    }
+  } catch {
+    // Gracefully fall back to default qualities
+  }
+
+  return result;
 }
 
 export function isRawMovieSearchQuery(
@@ -688,6 +754,7 @@ export interface RichDbMovie {
   language?: string;
   overview?: string;
   posterUrl?: string;
+  qualities?: string[];
   watchUrl: string;
 }
 
@@ -726,6 +793,12 @@ function normalizeRichMovieRow(row: Record<string, unknown>): RichDbMovie | null
     row.poster_url ?? row.poster ?? row.poster_path ?? row.thumbnail_url ?? row.backdrop_url ?? row.image_url
   );
 
+  const rawQualities = Array.isArray(row.qualities)
+    ? row.qualities.map((q) => String(q))
+    : row.quality
+      ? [String(row.quality)]
+      : undefined;
+
   return {
     id,
     title: title.slice(0, 120),
@@ -735,6 +808,7 @@ function normalizeRichMovieRow(row: Record<string, unknown>): RichDbMovie | null
     language,
     overview,
     posterUrl,
+    qualities: rawQualities ? normalizeQualities(rawQualities) : [...DEFAULT_MOVIE_QUALITIES],
     watchUrl: buildFlimfyBoxWatchUrl(id),
   };
 }
@@ -795,7 +869,11 @@ export async function lookupRichMovieInFlimfyBoxDb(titleQuery: string): Promise<
           );
           for (const row of res.rows) {
             const item = normalizeRichMovieRow(row);
-            if (item) return item;
+            if (item) {
+              const qMap = await fetchMovieQualitiesMap(pool, dbUrl, [item.id]);
+              item.qualities = qMap.get(item.id) || [...DEFAULT_MOVIE_QUALITIES];
+              return item;
+            }
           }
         }
       }
@@ -880,6 +958,16 @@ export async function fetchLatestStandardDbMovies(limit = 12): Promise<RichDbMov
         for (const row of res.rows) {
           const item = normalizeRichMovieRow(row);
           if (item) out.push(item);
+        }
+        if (out.length > 0) {
+          const qMap = await fetchMovieQualitiesMap(
+            pool,
+            dbUrl,
+            out.map((m) => m.id)
+          );
+          for (const item of out) {
+            item.qualities = qMap.get(item.id) || [...DEFAULT_MOVIE_QUALITIES];
+          }
         }
         return out;
       }

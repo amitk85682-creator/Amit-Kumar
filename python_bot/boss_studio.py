@@ -16,6 +16,7 @@ Capabilities:
 from __future__ import annotations
 
 import datetime as dt
+import html
 import io
 import json
 import os
@@ -72,7 +73,7 @@ class BossStudioPost:
     poster_url: str = ""
     download_label: str = ""
     download_url: str = ""
-    movie_meta: dict[str, str] = field(default_factory=dict)
+    movie_meta: dict[str, Any] = field(default_factory=dict)
 
 
 def _is_boss(update: Update) -> bool:
@@ -145,54 +146,137 @@ def _build_studio_keyboard(
     return InlineKeyboardMarkup([row1, row2])
 
 
+FLIMFYBOX_CHANNEL_URL = "https://t.me/FlimfyBoxx"
+FLIMFYBOX_BACKUP_URL = "https://t.me/FlimfyBoxBackUp"
+DEFAULT_QUALITIES = ["1080p", "720p", "480p"]
+
+
+def _build_official_flimfybox_buttons(watch_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("📤 Click Here To Download 📤", url=watch_url)],
+            [InlineKeyboardButton("Join Channel", url=FLIMFYBOX_CHANNEL_URL)],
+        ]
+    )
+
+
+def _build_db_movie_preview_keyboard(post_id: str, watch_url: str) -> InlineKeyboardMarkup:
+    rows = []
+    if watch_url:
+        rows.append([InlineKeyboardButton("📤 Click Here To Download 📤", url=watch_url)])
+        rows.append([InlineKeyboardButton("Join Channel", url=FLIMFYBOX_CHANNEL_URL)])
+    rows.append(
+        [
+            InlineKeyboardButton("📢 Post to Channel", callback_data=f"boss_post:channel:{post_id}"),
+            InlineKeyboardButton("💬 Post to Group", callback_data=f"boss_post:group:{post_id}"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Rewrite", callback_data=f"boss_post:rewrite:{post_id}"),
+            InlineKeyboardButton("❌ Cancel", callback_data=f"boss_post:cancel:{post_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
 def _build_publish_reply_markup(post: BossStudioPost) -> InlineKeyboardMarkup | None:
+    if post.kind == "db_movie" and post.download_url:
+        return _build_official_flimfybox_buttons(post.download_url)
     if post.download_url and post.download_label:
         return InlineKeyboardMarkup([[InlineKeyboardButton(post.download_label, url=post.download_url)]])
     return None
 
 
-def _format_clean_rating(raw: str | None) -> str:
-    if not raw:
-        return ""
+def _clean_one_line_hinglish_hook(raw_hook: str, fallback_title: str = "") -> str:
+    text = re.sub(r"<[^>]+>", " ", str(raw_hook or ""))
+    text = re.sub(r"[\r\n]+", " ", text)
+    text = re.sub(r"\s*[—–]\s*", ", ", text)
+    text = re.sub(r"[*_`~#]", "", text)
+    text = text.strip(" \"'“”‘’")
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        text = (
+            f"{fallback_title} dekhne ke baad neend udna pakka hai, miss mat karna!"
+            if fallback_title
+            else "Full paisa vasool watch hai, ek baar start kiya toh rukoge nahi!"
+        )
+    words = text.split()
+    if len(words) > 16:
+        text = " ".join(words[:16]).rstrip(",;:.-!?") + "!"
+    return text
+
+
+def _format_imdb_html(raw: Any) -> str:
+    cleaned = re.sub(r"/10", "", str(raw or ""), flags=re.I).replace("★", "").strip()
+    if not cleaned or cleaned.lower() in ("n/a", "pending"):
+        return "★ Pending"
     try:
-        num = float(str(raw).strip())
+        num = float(cleaned)
         if 0 < num <= 10:
-            return f"{num:.1f}/10"
+            return f"★ {html.escape(f'{num:.1f}')}/10"
     except ValueError:
         pass
-    return str(raw).strip()
+    return "★ Pending"
 
 
 def _format_db_movie_caption(post: BossStudioPost) -> str:
     meta = post.movie_meta or {}
-    title = meta.get("title") or post.headline
-    year = meta.get("year")
-    rating = _format_clean_rating(meta.get("rating"))
-    genre = meta.get("genre")
-    language = meta.get("language")
+    title_raw = str(meta.get("title") or post.headline or "UNTITLED").strip()
+    title_upper = html.escape(title_raw.upper())
 
-    header = f"🎬 {title}" + (f" ({year})" if year else "")
-    badges = [p for p in (f"⭐ {rating}" if rating else "", genre, language) if p]
-    meta_line = " · ".join(badges)
-    parts = [header]
-    if meta_line:
-        parts.append(meta_line)
-    if post.caption:
-        parts.append("")
-        parts.append(post.caption)
-    return "\n".join(parts)[:1024]
+    year_raw = str(meta.get("year") or "").strip()
+    year_m = re.search(r"\b(19\d{2}|20\d{2})\b", year_raw)
+    year_clean = year_m.group(1) if year_m else ("" if year_raw in ("", "0", "N/A", "n/a") else year_raw)
+    title_line = (
+        f"🎬 <b>{title_upper}</b> <code>({html.escape(year_clean)})</code>"
+        if year_clean
+        else f"🎬 <b>{title_upper}</b>"
+    )
+
+    hook = html.escape(_clean_one_line_hinglish_hook(post.caption, title_raw))
+
+    raw_genres = re.split(r"[,/|•]+", str(meta.get("genre") or ""))
+    genres = []
+    for g in raw_genres:
+        g_clean = g.strip()
+        if g_clean and g_clean.lower() not in ("n/a", "unknown") and g_clean not in genres:
+            genres.append(g_clean)
+    genre_html = " • ".join(html.escape(g) for g in genres[:4]) if genres else "Cinema"
+
+    lang_raw = re.sub(r"\s+", " ", str(meta.get("language") or "")).strip()
+    audio_html = html.escape(lang_raw) if lang_raw and lang_raw.lower() not in ("n/a", "unknown") else "Hindi"
+
+    raw_quals = meta.get("qualities")
+    quals = [str(q).strip() for q in raw_quals if str(q).strip()] if isinstance(raw_quals, list) and raw_quals else list(DEFAULT_QUALITIES)
+    quality_html = " • ".join(f"<code>{html.escape(q)}</code>" for q in quals)
+
+    imdb_html = _format_imdb_html(meta.get("rating"))
+
+    lines = [
+        title_line,
+        "",
+        f"<blockquote>✨ <i>{hook}</i>",
+        f"✦ <b>Genre:</b> {genre_html}",
+        f"✦ <b>Audio:</b> {audio_html}",
+        f"✦ <b>Quality:</b> {quality_html}",
+        f"✦ <b>IMDb:</b> {imdb_html}",
+        "",
+        "━━━━━━━━━━━━━━━",
+        f"🔔 <b>Backup:</b> <a href='{FLIMFYBOX_BACKUP_URL}'>Join FlimfyBox Backup</a>",
+        "<b>⬇ Tap below to download</b></blockquote>",
+    ]
+    return "\n".join(lines)[:1024]
 
 
 def _format_preview_caption(post: BossStudioPost) -> str:
+    if post.kind == "db_movie":
+        return _format_db_movie_caption(post)
+
     poll_block = ""
     if post.poll_question and len(post.poll_options) >= 2:
         opts = "\n".join(f"{i + 1}. {opt}" for i, opt in enumerate(post.poll_options[:3]))
         poll_block = f"\n\n📊 Poll Follow-up:\n{post.poll_question}\n{opts}"
-
-    if post.kind == "db_movie":
-        base = _format_db_movie_caption(post)
-        btn_note = f"\n\nButton attached on post:\n[{post.download_label}]" if post.download_url else ""
-        return f"{base}{btn_note}{poll_block}"[:1024]
 
     if post.is_raw:
         text = post.caption or "(Raw media without caption)"
@@ -279,6 +363,7 @@ async def _send_post_object(
                 chat_id=chat_id,
                 photo=io.BytesIO(photo_bytes),
                 caption=caption[:1024],
+                parse_mode="HTML",
                 reply_markup=markup,
             )
         elif post.poster_url:
@@ -286,12 +371,14 @@ async def _send_post_object(
                 chat_id=chat_id,
                 photo=post.poster_url,
                 caption=caption[:1024],
+                parse_mode="HTML",
                 reply_markup=markup,
             )
         else:
             sent = await bot.send_message(
                 chat_id=chat_id,
                 text=caption[:4096],
+                parse_mode="HTML",
                 reply_markup=markup,
             )
     elif post.kind == "ai_poster" and post.poster_path and Path(post.poster_path).exists():
@@ -499,20 +586,12 @@ async def handle_boss_pm_text(update: Update, context: ContextTypes.DEFAULT_TYPE
             post_id = secrets.token_hex(5)
             poster_path = ""
 
-            # Prefer real DB poster_url; fallback to local Pillow poster only if poster_url is missing/broken
+            # Send clean original DB poster_url directly (NO square blurred canvas!)
             poster_bytes = await _fetch_poster_bytes(movie.get("poster_url", ""))
             STUDIO_POSTERS_DIR.mkdir(exist_ok=True)
             if poster_bytes:
                 poster_path = str(STUDIO_POSTERS_DIR / f"db_{post_id}.jpg")
                 Path(poster_path).write_bytes(poster_bytes)
-            elif not movie.get("poster_url"):
-                fallback_png = await render_flimfybox_poster(
-                    headline=movie["title"],
-                    kicker="NOW ON FLIMFYBOX",
-                    theme="hype",
-                )
-                poster_path = str(STUDIO_POSTERS_DIR / f"db_{post_id}.png")
-                Path(poster_path).write_bytes(fallback_png)
 
             post = BossStudioPost(
                 post_id=post_id,
@@ -521,9 +600,9 @@ async def handle_boss_pm_text(update: Update, context: ContextTypes.DEFAULT_TYPE
                 boss_prompt=prompt_text,
                 headline=movie["title"],
                 kicker="FLIMFYBOX DROP",
-                caption=draft.caption,
-                poll_question=draft.poll_question,
-                poll_options=draft.poll_options,
+                caption=_clean_one_line_hinglish_hook(draft.caption, movie["title"]),
+                poll_question="",
+                poll_options=[],
                 poster_theme="hype",
                 poster_path=poster_path,
                 poster_url=movie.get("poster_url", ""),
@@ -541,7 +620,7 @@ async def handle_boss_pm_text(update: Update, context: ContextTypes.DEFAULT_TYPE
                 chat_id=update.effective_chat.id,
                 post=post,
                 caption_override=_format_preview_caption(post),
-                reply_markup=_build_studio_keyboard(post_id, allow_rewrite=True, rewrite_label="🔄 Rewrite"),
+                reply_markup=_build_db_movie_preview_keyboard(post_id, post.download_url),
             )
             return
         except Exception as exc:
@@ -826,5 +905,9 @@ async def handle_boss_studio_callback(update: Update, context: ContextTypes.DEFA
             chat_id=update.effective_chat.id,
             post=post,
             caption_override=_format_preview_caption(post),
-            reply_markup=_build_studio_keyboard(post_id, allow_rewrite=True, rewrite_label=rewrite_btn_label),
+            reply_markup=(
+                _build_db_movie_preview_keyboard(post_id, post.download_url)
+                if post.kind == "db_movie"
+                else _build_studio_keyboard(post_id, allow_rewrite=True, rewrite_label=rewrite_btn_label)
+            ),
         )

@@ -355,8 +355,15 @@ export default function App() {
       const targetDraft = state?.queue.find((d) => d.id === id);
       let posterPngBase64: string | undefined;
 
-      // Always render & attach fresh 1080x1350 PNG for approve, send_admin_pm, or update
-      if (targetDraft && (action === 'approve' || action === 'send_admin_pm' || action === 'update')) {
+      // Render 1080x1350 PNG only for non-DB-spotlight drafts (DB movie posts send their clean original posterUrl directly)
+      const usesOriginalDbPoster = Boolean(
+        targetDraft?.brainAction === 'SPOTLIGHT_DB_MOVIE' && targetDraft?.posterUrl
+      );
+      if (
+        targetDraft &&
+        !usesOriginalDbPoster &&
+        (action === 'approve' || action === 'send_admin_pm' || action === 'update')
+      ) {
         const merged = { ...targetDraft, ...(payload?.updates || {}) };
         posterPngBase64 = await renderPosterToPngDataUrl({
           brandName: state?.brandName || 'FlimfyBox',

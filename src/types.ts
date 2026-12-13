@@ -58,6 +58,7 @@ export interface DraftItem {
   downloadLabel?: string;
   downloadUrl?: string;
   posterUrl?: string;
+  captionParseMode?: 'HTML';
 }
 
 export type BrainActionType =

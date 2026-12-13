@@ -287,12 +287,12 @@ async def create_caption_for_boss_media(
 
 
 async def create_caption_for_db_movie(
-    movie: dict[str, str],
+    movie: dict[str, Any],
     boss_instruction: str = "",
     funnier: bool = False,
     previous_caption: str = "",
 ) -> ContentDraft:
-    """Writes a punchy, raw human Hinglish hype caption for a verified FlimfyBox DB movie/series."""
+    """Writes a crisp 1-line human Hinglish hook for the FlimfyBox Cinema Minimal movie template."""
     meta_parts = [
         f"Title: {movie.get('title', '')}",
         f"Year: {movie.get('year')}" if movie.get("year") else "",
@@ -303,23 +303,22 @@ async def create_caption_for_db_movie(
     ]
     meta_text = "\n".join(p for p in meta_parts if p)
     tone = (
-        f"REWRITE FRESHER & PUNCHIER (do NOT repeat: {previous_caption[:160]})."
+        f"REWRITE A DIFFERENT PUNCHY 1-LINE HOOK (do NOT repeat: {previous_caption[:160]})."
         if funnier
-        else "Write a punchy, real-human Hinglish hype post so fans immediately tap the Download button below."
+        else "Write ONE punchy, real-human 1-line Hinglish hook for FlimfyBox Cinema Minimal card."
     )
     user_prompt = (
         f"Brand: {os.getenv('BRAND_NAME', 'FlimfyBox')}\n"
         f"VERIFIED AVAILABLE IN FLIMFYBOX DB:\n{meta_text}\n"
         f"Boss Instruction: {boss_instruction or 'Is movie ki mast post bana do.'}\n"
         f"Direction: {tone}\n"
-        "Caption MUST be ultra-short (1-2 crisp simple Hinglish lines, max 22 words, max 1 emoji, zero AI fluff, NO raw URLs — the Download button attaches right below).\n"
-        "Leave poll_question empty string and poll_options empty list unless Boss explicitly asked for a poll."
+        "Caption MUST be ONE single punchy human Hinglish line (12-16 words MAX, ZERO em-dashes, ZERO markdown, ZERO quotes, ZERO URLs).\n"
+        "Leave poll_question empty string and poll_options empty list."
     )
     raw_json, engine = await generate_with_fallback(user_prompt, json_mode=True)
-    draft = _parse_draft_json(raw_json, movie.get("title", "FlimfyBox Drop"), engine)
-    if "poll" not in (boss_instruction or "").lower():
-        draft.poll_question = ""
-        draft.poll_options = []
+    draft = _parse_draft_json(raw_json, str(movie.get("title", "FlimfyBox Drop")), engine)
+    draft.poll_question = ""
+    draft.poll_options = []
     return draft
 
 

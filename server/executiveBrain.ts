@@ -5,6 +5,12 @@ import {
   humanizePollQuestion,
 } from './ai.ts';
 import {
+  buildOfficialFlimfyBoxButtons,
+  cleanOneLineHinglishHook,
+  FLIMFYBOX_CHANNEL_URL,
+  formatCinemaMinimalHtml,
+} from './cinemaMinimal.ts';
+import {
   fetchLatestStandardDbMovies,
   type RichDbMovie,
 } from './dostGrounding.ts';
@@ -119,20 +125,6 @@ function formatCleanRating(raw?: string): string {
   return raw;
 }
 
-function buildDbSpotlightCaption(movie: RichDbMovie, hypeLine: string): string {
-  const header = `🎬 ${movie.title}${movie.year ? ` (${movie.year})` : ''}`;
-  const cleanRating = formatCleanRating(movie.rating);
-  const badges = [
-    cleanRating ? `⭐ ${cleanRating}` : '',
-    movie.genre || '',
-    movie.language || '',
-  ].filter(Boolean);
-  const lines = [header];
-  if (badges.length > 0) lines.push(badges.join(' · '));
-  if (hypeLine) lines.push('', hypeLine);
-  return lines.join('\n').slice(0, 1024);
-}
-
 async function tgJson(
   token: string,
   method: string,
@@ -156,29 +148,41 @@ async function tgJson(
   }
 }
 
-async function fetchSafePosterBuffer(url: string | undefined): Promise<{ buffer: Buffer; mime: string; ext: string } | null> {
-  if (!url || !url.startsWith('https://')) return null;
+function isPublicHttpsPosterUrl(url: string | undefined): boolean {
+  if (!url || !url.startsWith('https://')) return false;
   try {
     const parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
-    const allowed =
-      host === 'image.tmdb.org' ||
-      host.endsWith('.ytimg.com') ||
-      host === 'i.ytimg.com' ||
-      host.endsWith('.googleusercontent.com') ||
-      host.endsWith('.telesco.pe') ||
-      host.endsWith('.amazonaws.com') ||
-      host.endsWith('.cloudfront.net') ||
-      host.endsWith('.onrender.com');
-    if (!allowed) return null;
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-    const res = await fetch(url, {
+async function fetchSafePosterBuffer(url: string | undefined): Promise<{ buffer: Buffer; mime: string; ext: string } | null> {
+  if (!isPublicHttpsPosterUrl(url)) return null;
+  try {
+    const res = await fetch(url!, {
       headers: { 'User-Agent': 'FlimfyBoxBrain/1.0' },
       signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) return null;
     const arr = await res.arrayBuffer();
-    if (arr.byteLength < 1000 || arr.byteLength > 8 * 1024 * 1024) return null;
+    if (arr.byteLength < 800 || arr.byteLength > 8 * 1024 * 1024) return null;
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     const isPng = ct.includes('png');
     return {
@@ -197,6 +201,7 @@ async function tgSendPhotoOrText(params: {
   caption: string;
   draftId?: string;
   imageUrl?: string;
+  parseMode?: 'HTML';
   replyMarkup?: Record<string, unknown>;
 }): Promise<{ ok: boolean; messageId?: number; description?: string }> {
   const savedPng = params.draftId ? loadDraftPosterPng(params.draftId) : null;
@@ -204,6 +209,7 @@ async function tgSendPhotoOrText(params: {
     const form = new FormData();
     form.append('chat_id', params.chatId);
     form.append('caption', params.caption.slice(0, 1024));
+    if (params.parseMode) form.append('parse_mode', params.parseMode);
     if (params.replyMarkup) form.append('reply_markup', JSON.stringify(params.replyMarkup));
     form.append('photo', new Blob([new Uint8Array(savedPng)], { type: 'image/png' }), 'poster.png');
     try {
@@ -225,6 +231,7 @@ async function tgSendPhotoOrText(params: {
       const form = new FormData();
       form.append('chat_id', params.chatId);
       form.append('caption', params.caption.slice(0, 1024));
+      if (params.parseMode) form.append('parse_mode', params.parseMode);
       if (params.replyMarkup) form.append('reply_markup', JSON.stringify(params.replyMarkup));
       form.append(
         'photo',
@@ -243,11 +250,25 @@ async function tgSendPhotoOrText(params: {
         // Fall through
       }
     }
+
+    if (isPublicHttpsPosterUrl(params.imageUrl)) {
+      const direct = await tgJson(params.token, 'sendPhoto', {
+        chat_id: params.chatId,
+        photo: params.imageUrl,
+        caption: params.caption.slice(0, 1024),
+        ...(params.parseMode ? { parse_mode: params.parseMode } : {}),
+        ...(params.replyMarkup ? { reply_markup: params.replyMarkup } : {}),
+      });
+      if (direct.ok) {
+        return { ok: true, messageId: Number(direct.result?.message_id || 0) || undefined };
+      }
+    }
   }
 
   const msgRes = await tgJson(params.token, 'sendMessage', {
     chat_id: params.chatId,
     text: params.caption.slice(0, 4096),
+    ...(params.parseMode ? { parse_mode: params.parseMode } : {}),
     ...(params.replyMarkup ? { reply_markup: params.replyMarkup } : {}),
   });
   return {
@@ -300,7 +321,7 @@ Pick EXACTLY ONE tool from these 5 actions:
 
 STRICT WRITING STYLE (NO AI SLOP):
 - reasoningHinglish: 1-2 short natural plain-Hinglish sentences explaining HOW & WHY you decided (e.g. "Group mein aaj thriller ki baat chal rahi thi aur subah news post ho chuki hai, isliye DB se Maharaja spotlight choose kiya").
-- caption: Ultra-short 1-2 casual Hinglish lines (10-22 words max, max 1 emoji, ZERO hashtags, ZERO markdown *, ZERO em-dash —, ZERO "Bhai log").
+- caption: If action is SPOTLIGHT_DB_MOVIE, write ONE punchy human 1-line Hinglish hook (max 12-16 words, ZERO em-dashes, ZERO markdown). Otherwise ultra-short 1-2 casual Hinglish lines (10-22 words max, max 1 emoji, ZERO hashtags, ZERO markdown *, ZERO em-dash —, ZERO "Bhai log").
 - pollQuestion: 3-8 blunt everyday Hinglish words (ZERO emojis). Only include if posting news/poll.
 - pollOptions: 2 or 3 ultra-short plain-text options (1-4 words each, ZERO emojis).
 
@@ -313,7 +334,7 @@ Return STRICT JSON ONLY with keys:
   "kicker": "1-2 word uppercase label like DB SPOTLIGHT or BREAKING or FRIDAY DEBATE",
   "headline": "punchy 3-6 word title",
   "subline": "short 4-7 word subline",
-  "caption": "ultra-short 1-2 line Hinglish caption (max 22 words)",
+  "caption": "for SPOTLIGHT_DB_MOVIE: 1-line punchy Hinglish hook (max 12-16 words); otherwise 1-2 line Hinglish caption",
   "pollQuestion": "blunt 3-8 word poll question or empty string",
   "pollOptions": ["opt1", "opt2", "opt3"]
 }`;
@@ -559,10 +580,11 @@ export async function runExecutiveBrainCycle(params: {
         chosenTitle = chosenMovie.title;
         chosenMovieId = chosenMovie.id;
         imageUrl = chosenMovie.posterUrl;
-        const hypeLine =
-          cleanShortCaption(String(rawDecision.caption || '')) ||
-          `${chosenMovie.title} abhi FlimfyBox pe full HD mein ready hai, miss mat karna 🔥`;
-        const fullMovieCaption = buildDbSpotlightCaption(chosenMovie, hypeLine);
+        const hook = cleanOneLineHinglishHook(
+          String(rawDecision.caption || ''),
+          chosenMovie.title
+        );
+        const fullMovieCaption = formatCinemaMinimalHtml(chosenMovie, hook);
 
         draft = {
           id: `brain_${crypto.randomBytes(5).toString('hex')}`,
@@ -578,6 +600,7 @@ export async function runExecutiveBrainCycle(params: {
           headline: `${chosenMovie.title}${chosenMovie.year ? ` (${chosenMovie.year})` : ''}`,
           subline: [chosenMovie.genre, chosenMovie.language].filter(Boolean).join(' · ') || 'Watch on FlimfyBox',
           caption: fullMovieCaption,
+          captionParseMode: 'HTML',
           pollQuestion: '',
           pollOptions: [],
           posterTheme: 'premiere',
@@ -663,21 +686,24 @@ export async function runExecutiveBrainCycle(params: {
 
       // Dispatch based on mode (Full Autopilot vs 1-Tap Admin PM Approval)
       if (state.mode === 'autopilot' && token && channelId) {
-        const channelCaption =
-          action === 'SPOTLIGHT_DB_MOVIE'
-            ? draft.caption
-            : `${draft.kicker}\n${draft.headline}\n\n${draft.caption}`;
+        const isDbSpotlight = action === 'SPOTLIGHT_DB_MOVIE';
+        const channelCaption = isDbSpotlight
+          ? draft.caption
+          : `${draft.kicker}\n${draft.headline}\n\n${draft.caption}`;
         const replyMarkup =
-          draft.downloadUrl && draft.downloadLabel
-            ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
-            : undefined;
+          isDbSpotlight && draft.downloadUrl
+            ? buildOfficialFlimfyBoxButtons(draft.downloadUrl)
+            : draft.downloadUrl && draft.downloadLabel
+              ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
+              : undefined;
 
         const sent = await tgSendPhotoOrText({
           token,
           chatId: channelId,
           caption: channelCaption,
-          draftId: draft.id,
+          draftId: isDbSpotlight ? undefined : draft.id,
           imageUrl,
+          parseMode: draft.captionParseMode,
           replyMarkup,
         });
 
@@ -738,39 +764,71 @@ export async function runExecutiveBrainCycle(params: {
         }
       } else if (token && adminId) {
         // 1-Tap Admin PM Approval Preview WITH transparent Brain Thought!
-        const pmLines = [
-          `🧠 AI Brain Decision: ${action}`,
-          `Soch: ${reasoningHinglish}`,
-          '',
-          action === 'SPOTLIGHT_DB_MOVIE' ? draft.caption : `[${draft.kicker}] ${draft.headline}\n${draft.caption}`,
-        ];
-        if (draft.downloadLabel && draft.downloadUrl) {
-          pmLines.push('', `Button on Channel: [${draft.downloadLabel}]`);
-        }
-        if (draft.pollQuestion && draft.pollOptions.length >= 2) {
-          pmLines.push(
-            '',
-            `📊 Poll: ${draft.pollQuestion}`,
-            ...draft.pollOptions.map((o, i) => `${i + 1}. ${o}`)
-          );
-        }
-
-        const pmRes = await tgSendPhotoOrText({
-          token,
-          chatId: adminId,
-          caption: pmLines.join('\n').slice(0, 1024),
-          draftId: draft.id,
-          imageUrl,
-          replyMarkup: {
-            inline_keyboard: [
-              [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${draft.id}` }],
-              [
-                { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
-                { text: '❌ Skip', callback_data: `skip:${draft.id}` },
+        let pmRes: { ok: boolean; messageId?: number; description?: string };
+        if (action === 'SPOTLIGHT_DB_MOVIE' && draft.downloadUrl) {
+          pmRes = await tgSendPhotoOrText({
+            token,
+            chatId: adminId,
+            caption: draft.caption,
+            draftId: undefined,
+            imageUrl,
+            parseMode: 'HTML',
+            replyMarkup: {
+              inline_keyboard: [
+                [{ text: '📤 Click Here To Download 📤', url: draft.downloadUrl }],
+                [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
+                [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${draft.id}` }],
+                [
+                  { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
+                  { text: '❌ Skip', callback_data: `skip:${draft.id}` },
+                ],
               ],
-            ],
-          },
-        });
+            },
+          });
+          if (pmRes.ok) {
+            await tgJson(token, 'sendMessage', {
+              chat_id: adminId,
+              text: `🧠 AI Brain Decision: SPOTLIGHT_DB_MOVIE\nSoch: ${reasoningHinglish}`,
+              ...(pmRes.messageId
+                ? { reply_parameters: { message_id: pmRes.messageId, allow_sending_without_reply: true } }
+                : {}),
+            });
+          }
+        } else {
+          const pmLines = [
+            `🧠 AI Brain Decision: ${action}`,
+            `Soch: ${reasoningHinglish}`,
+            '',
+            `[${draft.kicker}] ${draft.headline}\n${draft.caption}`,
+          ];
+          if (draft.downloadLabel && draft.downloadUrl) {
+            pmLines.push('', `Button on Channel: [${draft.downloadLabel}]`);
+          }
+          if (draft.pollQuestion && draft.pollOptions.length >= 2) {
+            pmLines.push(
+              '',
+              `📊 Poll: ${draft.pollQuestion}`,
+              ...draft.pollOptions.map((o, i) => `${i + 1}. ${o}`)
+            );
+          }
+
+          pmRes = await tgSendPhotoOrText({
+            token,
+            chatId: adminId,
+            caption: pmLines.join('\n').slice(0, 1024),
+            draftId: draft.id,
+            imageUrl,
+            replyMarkup: {
+              inline_keyboard: [
+                [{ text: '✅ Approve & Post to Channel', callback_data: `approve:${draft.id}` }],
+                [
+                  { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
+                  { text: '❌ Skip', callback_data: `skip:${draft.id}` },
+                ],
+              ],
+            },
+          });
+        }
 
         draft.adminPmSent = pmRes.ok;
         executionOutcome = pmRes.ok ? 'sent_admin_pm' : 'failed';

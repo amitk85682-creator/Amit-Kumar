@@ -194,6 +194,7 @@ async function fetchYouTubeTrailers(): Promise<ScoutSignal[]> {
           isHypeEvent: isHypeEvent || /trailer|teaser|look|promo/i.test(title),
           hypeStage: /trailer|teaser|special look|official/i.test(title) ? 'post_release' : hypeStage,
           isVerifiedLive: true,
+          backdropUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
         });
       }
     })
@@ -322,6 +323,7 @@ async function fetchPublicTelegramChannels(handles: string[]): Promise<ScoutSign
         const datetimeIso =
           block.match(/<time[^>]*datetime="([^"]+)"/)?.[1] || new Date().toISOString();
 
+        const photoMatch = block.match(/tgme_widget_message_photo_wrap[^>]*background-image:url\('(https:\/\/[^']+)'\)/i);
         const title = clean.slice(0, 108) + (clean.length > 108 ? '...' : '');
         const { isHypeEvent, hypeStage } = detectHype(clean);
         results.push({
@@ -335,6 +337,7 @@ async function fetchPublicTelegramChannels(handles: string[]): Promise<ScoutSign
           isHypeEvent,
           hypeStage,
           isVerifiedLive: true,
+          backdropUrl: photoMatch?.[1] || undefined,
         });
       }
     })
@@ -414,3 +417,118 @@ export async function runLiveScout(competitorHandles: string[]): Promise<ScoutSi
 
   return unique.slice(0, 28);
 }
+
+function extractYouTubeVideoId(url?: string): string | null {
+  if (!url) return null;
+  const watchMatch = url.match(/[?&]v=([A-Za-z0-9_-]{11})/);
+  if (watchMatch?.[1]) return watchMatch[1];
+  const shortMatch = url.match(/youtu\.be\/([A-Za-z0-9_-]{11})/);
+  return shortMatch?.[1] || null;
+}
+
+function buildTmdbSearchCandidates(rawTitle: string): string[] {
+  const withoutOutlet = rawTitle
+    .replace(/\s[-|–—]\s[^-|–—]{2,50}$/, '')
+    .replace(/\b(official|trailer|teaser|special look|first look|drop|drops|dropped|out now|release date|box office|collection|review|update|news|netflix|prime video|hotstar|jiohotstar|ott|hindi|dubbed|full movie|watch|breaking|marvel|bollywood|hollywood)\b/gi, ' ')
+    .replace(/[|!?:;"'()[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const candidates: string[] = [];
+  if (withoutOutlet.length >= 2) candidates.push(withoutOutlet.slice(0, 50));
+
+  const words = withoutOutlet.split(/\s+/).filter((w) => w.length >= 2);
+  if (words.length >= 3) candidates.push(words.slice(0, 3).join(' '));
+  if (words.length >= 2) candidates.push(words.slice(0, 2).join(' '));
+  if (words.length >= 1 && words[0].length >= 4) candidates.push(words[0]);
+
+  return Array.from(new Set(candidates.map((c) => c.trim()).filter((c) => c.length >= 2))).slice(0, 3);
+}
+
+/**
+ * Resolves a real HD visual (YouTube thumbnail or TMDB movie/TV backdrop/poster)
+ * so autonomous news/trailer posts NEVER go out as ugly bare text without a photo.
+ */
+export async function resolveVisualBackdropForTopic(params: {
+  title: string;
+  sourceUrl?: string;
+  existingUrl?: string;
+}): Promise<string | undefined> {
+  if (params.existingUrl && params.existingUrl.startsWith('https://')) {
+    return params.existingUrl;
+  }
+
+  const ytId = extractYouTubeVideoId(params.sourceUrl);
+  if (ytId) {
+    return `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
+  }
+
+  const apiKey = process.env.TMDB_API_KEY?.trim();
+  const candidates = buildTmdbSearchCandidates(params.title);
+
+  if (apiKey) {
+    const isBearer = apiKey.startsWith('eyJ');
+    for (const query of candidates) {
+      try {
+        const tmdbUrl = isBearer
+          ? `https://api.themoviedb.org/3/search/multi?query=${encodeURIComponent(query)}&include_adult=false&language=en-US`
+          : `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(apiKey)}&query=${encodeURIComponent(query)}&include_adult=false&language=en-US`;
+        const res = await fetch(tmdbUrl, {
+          headers: isBearer ? { Authorization: `Bearer ${apiKey}` } : undefined,
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok) continue;
+        const data = (await res.json()) as {
+          results?: Array<{
+            media_type?: string;
+            backdrop_path?: string | null;
+            poster_path?: string | null;
+            profile_path?: string | null;
+            popularity?: number;
+          }>;
+        };
+        const ranked = (data.results || [])
+          .filter((r) => r.backdrop_path || r.poster_path || r.profile_path)
+          .sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+
+        const best = ranked[0];
+        if (best?.backdrop_path) return `https://image.tmdb.org/t/p/w1280${best.backdrop_path}`;
+        if (best?.poster_path) return `https://image.tmdb.org/t/p/w780${best.poster_path}`;
+        if (best?.profile_path) return `https://image.tmdb.org/t/p/w780${best.profile_path}`;
+      } catch {
+        // Try next candidate
+      }
+    }
+  }
+
+  // Zero-key fallback: Wikipedia opensearch + REST summary image for major movies/shows
+  for (const query of candidates.slice(0, 2)) {
+    try {
+      const searchRes = await fetch(
+        `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(`${query} film`)}&limit=2&namespace=0&format=json`,
+        { headers: { 'User-Agent': 'FlimfyBoxBot/1.0' }, signal: AbortSignal.timeout(5000) }
+      );
+      if (!searchRes.ok) continue;
+      const openData = (await searchRes.json()) as [string, string[]];
+      const pageTitle = openData?.[1]?.[0];
+      if (!pageTitle) continue;
+      const sumRes = await fetch(
+        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(pageTitle.replace(/\s+/g, '_'))}`,
+        { headers: { 'User-Agent': 'FlimfyBoxBot/1.0' }, signal: AbortSignal.timeout(5000) }
+      );
+      if (!sumRes.ok) continue;
+      const sumData = (await sumRes.json()) as {
+        originalimage?: { source?: string };
+        thumbnail?: { source?: string };
+      };
+      const wikiImg = sumData.originalimage?.source || sumData.thumbnail?.source;
+      if (wikiImg && wikiImg.startsWith('https://') && !/\.svg(\?|$)/i.test(wikiImg)) {
+        return wikiImg;
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  return undefined;
+}
+

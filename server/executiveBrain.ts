@@ -5,9 +5,10 @@ import {
   humanizePollQuestion,
 } from './ai.ts';
 import {
-  buildOfficialFlimfyBoxButtons,
+  buildChannelButtonsForDraft,
   cleanOneLineHinglishHook,
   FLIMFYBOX_CHANNEL_URL,
+  formatChannelUpdateHtml,
   formatCinemaMinimalHtml,
 } from './cinemaMinimal.ts';
 import {
@@ -22,7 +23,7 @@ import {
   pruneGroupChatter24h,
   recordMemory7d,
 } from './memoryBridge.ts';
-import { runLiveScout } from './scout.ts';
+import { resolveVisualBackdropForTopic, runLiveScout } from './scout.ts';
 import { loadDraftPosterPng, loadWorkspace, saveWorkspace } from './store.ts';
 import type {
   BrainActionType,
@@ -95,25 +96,25 @@ function cleanShortCaption(raw: string): string {
     .replace(/`([^`]+)`/g, '$1')
     .replace(/#[A-Za-z0-9_]+/g, '')
     .replace(/\s*[—–]\s*/g, ', ')
-    .replace(/^(bhai\s+log[,!:\s]+|doston[,!:\s]+|hello\s+everyone[,!:\s]+)/i, '')
+    .replace(/^(bhai\s+log[,!:\s]+|doston[,!:\s]+|dosto[,!:\s]+|hello\s+everyone[,!:\s]+|breaking[:!\s]+)/i, '')
     .trim();
   const lines = text
     .split(/\n+/)
     .map((l) => l.trim())
     .filter(Boolean)
-    .slice(0, 2);
+    .slice(0, 3);
   text = lines.join('\n');
 
   const emojiRe = /\p{Extended_Pictographic}/gu;
   let count = 0;
   text = text.replace(emojiRe, (m) => {
     count += 1;
-    return count <= 1 ? m : '';
+    return count <= 2 ? m : '';
   });
 
   const words = text.split(/\s+/);
-  if (words.length > 26) {
-    text = words.slice(0, 24).join(' ').replace(/[,;:\s]+$/, '').trim();
+  if (words.length > 44) {
+    text = words.slice(0, 42).join(' ').replace(/[,;:\s]+$/, '').trim();
   }
   return text;
 }
@@ -319,9 +320,12 @@ Pick EXACTLY ONE tool from these 5 actions:
 4. "CROSS_PROMO_GROUP_TO_CHANNEL" — ONLY if the Group has been active, bridge daily cap still has room, and we haven't promoted the channel in the group recently.
 5. "DO_NOTHING_WAIT" — Smart human restraint! Choose this during dead late-night hours (00:30-07:30 IST), or if we already posted very recently, or if nothing feels exciting enough right now.
 
-STRICT WRITING STYLE (NO AI SLOP):
+STRICT WRITING STYLE (REAL HUMAN INDIAN CHANNEL ADMIN — ZERO BOT SLOP):
 - reasoningHinglish: 1-2 short natural plain-Hinglish sentences explaining HOW & WHY you decided (e.g. "Group mein aaj thriller ki baat chal rahi thi aur subah news post ho chuki hai, isliye DB se Maharaja spotlight choose kiya").
-- caption: If action is SPOTLIGHT_DB_MOVIE, write ONE punchy human 1-line Hinglish hook (max 12-16 words, ZERO em-dashes, ZERO markdown). Otherwise ultra-short 1-2 casual Hinglish lines (10-22 words max, max 1 emoji, ZERO hashtags, ZERO markdown *, ZERO em-dash —, ZERO "Bhai log").
+- caption:
+  * If action is SPOTLIGHT_DB_MOVIE: write ONE punchy human 1-line Hinglish hook (10-16 words, ZERO em-dashes, ZERO markdown).
+  * If action is POST_BREAKING_NEWS or POST_FUNNY_POLL_OR_DEBATE: write 2 natural, substantive Hinglish sentences (20-38 words) referencing REAL details from the signal/topic + a genuine Indian movie fan reaction. STRICTLY FORBIDDEN: lazy filler like "naya trailer aaya, dekhna mat bhoolna", "mat bhoolna", "stay tuned", "hype next level hai", "Bhai log", hashtags, markdown *, or em-dashes.
+- headline: clean, natural 4-8 word title (NEVER write ALL CAPS "BREAKING" inside the headline).
 - pollQuestion: 3-8 blunt everyday Hinglish words (ZERO emojis). Only include if posting news/poll.
 - pollOptions: 2 or 3 ultra-short plain-text options (1-4 words each, ZERO emojis).
 
@@ -331,10 +335,10 @@ Return STRICT JSON ONLY with keys:
   "reasoningHinglish": "short plain Hinglish explanation of WHY",
   "signalId": "exact signal id if POST_BREAKING_NEWS else empty string",
   "movieId": "exact movie id if SPOTLIGHT_DB_MOVIE else empty string",
-  "kicker": "1-2 word uppercase label like DB SPOTLIGHT or BREAKING or FRIDAY DEBATE",
-  "headline": "punchy 3-6 word title",
+  "kicker": "1-2 word label like DB SPOTLIGHT or TRAILER DROP or FRIDAY DEBATE",
+  "headline": "clean natural 4-8 word title",
   "subline": "short 4-7 word subline",
-  "caption": "for SPOTLIGHT_DB_MOVIE: 1-line punchy Hinglish hook (max 12-16 words); otherwise 1-2 line Hinglish caption",
+  "caption": "for SPOTLIGHT_DB_MOVIE: 1-line punchy Hinglish hook (max 16 words); for news/debate: 2 substantive natural Hinglish sentences (20-38 words, zero bot cliches)",
   "pollQuestion": "blunt 3-8 word poll question or empty string",
   "pollOptions": ["opt1", "opt2", "opt3"]
 }`;
@@ -452,7 +456,10 @@ export async function runExecutiveBrainCycle(params: {
       freshSignals.length > 0
         ? freshSignals
             .slice(0, 10)
-            .map((s) => `- [signalId=${s.id}] [${s.category}${s.isHypeEvent ? ' HYPE' : ''}] ${s.title} (${s.source})`)
+            .map(
+              (s) =>
+                `- [signalId=${s.id}] [${s.category}${s.isHypeEvent ? ' HYPE' : ''}] ${s.title} (${s.source})${s.summary ? ` — ${s.summary.slice(0, 150)}` : ''}`
+            )
             .join('\n')
         : '- (No fresh breaking signals right now)',
       '',
@@ -615,10 +622,14 @@ export async function runExecutiveBrainCycle(params: {
         };
       } else if (action === 'POST_BREAKING_NEWS' && chosenSignal) {
         chosenTitle = chosenSignal.title;
-        imageUrl = chosenSignal.backdropUrl;
+        imageUrl = await resolveVisualBackdropForTopic({
+          title: `${rawDecision.headline || ''} ${chosenSignal.title}`,
+          sourceUrl: chosenSignal.url,
+          existingUrl: chosenSignal.backdropUrl,
+        });
         const shortCap =
           cleanShortCaption(String(rawDecision.caption || '')) ||
-          `${chosenSignal.title} ka fresh update aa gaya hai, hype next level hai 🔥`;
+          `${chosenSignal.title} ka official update aa gaya hai. Fans ka reaction dekh ke lag raha hai is baar buzz genuinely solid hai, poora update neeche button se dekh sakte ho.`;
         const pQ = humanizePollQuestion(String(rawDecision.pollQuestion || ''));
         const pOpts = humanizePollOptions(rawDecision.pollOptions);
 
@@ -632,10 +643,11 @@ export async function runExecutiveBrainCycle(params: {
           sourceCategory: chosenSignal.category,
           isVerifiedLive: true,
           hypeStage: chosenSignal.hypeStage,
-          kicker: String(rawDecision.kicker || 'BREAKING UPDATE').toUpperCase().slice(0, 22),
-          headline: String(rawDecision.headline || chosenSignal.title).slice(0, 64),
+          kicker: String(rawDecision.kicker || 'CINEMA UPDATE').toUpperCase().slice(0, 22),
+          headline: String(rawDecision.headline || chosenSignal.title).slice(0, 72),
           subline: String(rawDecision.subline || 'Fresh Cinema Desk').slice(0, 60),
           caption: shortCap,
+          captionParseMode: 'HTML',
           pollQuestion: pOpts.length >= 2 ? pQ : '',
           pollOptions: pOpts.length >= 2 ? pOpts : [],
           posterTheme: chosenSignal.isHypeEvent ? 'hype' : 'ott',
@@ -643,7 +655,7 @@ export async function runExecutiveBrainCycle(params: {
           engineUsed,
           brainAction: action,
           brainReasoning: reasoningHinglish,
-          posterUrl: chosenSignal.backdropUrl,
+          posterUrl: imageUrl,
         };
       } else {
         // POST_FUNNY_POLL_OR_DEBATE
@@ -688,15 +700,8 @@ export async function runExecutiveBrainCycle(params: {
       // Dispatch based on mode (Full Autopilot vs 1-Tap Admin PM Approval)
       if (state.mode === 'autopilot' && token && (channelId || groupId)) {
         const isDbSpotlight = action === 'SPOTLIGHT_DB_MOVIE';
-        const channelCaption = isDbSpotlight
-          ? draft.caption
-          : `${draft.kicker}\n${draft.headline}\n\n${draft.caption}`;
-        const replyMarkup =
-          isDbSpotlight && draft.downloadUrl
-            ? buildOfficialFlimfyBoxButtons(draft.downloadUrl)
-            : draft.downloadUrl && draft.downloadLabel
-              ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
-              : undefined;
+        const channelCaption = isDbSpotlight ? draft.caption : formatChannelUpdateHtml(draft);
+        const replyMarkup = buildChannelButtonsForDraft(draft);
 
         const dispatchOne = async (targetId: string, label: string) => {
           if (!targetId) {
@@ -708,7 +713,7 @@ export async function runExecutiveBrainCycle(params: {
             caption: channelCaption,
             draftId: isDbSpotlight ? undefined : draft.id,
             imageUrl,
-            parseMode: draft.captionParseMode,
+            parseMode: 'HTML',
             replyMarkup,
           });
           if (!sent.ok) {
@@ -817,31 +822,19 @@ export async function runExecutiveBrainCycle(params: {
             });
           }
         } else {
-          const pmLines = [
-            `🧠 AI Brain Decision: ${action}`,
-            `Soch: ${reasoningHinglish}`,
-            '',
-            `[${draft.kicker}] ${draft.headline}\n${draft.caption}`,
-          ];
-          if (draft.downloadLabel && draft.downloadUrl) {
-            pmLines.push('', `Button on Channel: [${draft.downloadLabel}]`);
-          }
-          if (draft.pollQuestion && draft.pollOptions.length >= 2) {
-            pmLines.push(
-              '',
-              `📊 Poll: ${draft.pollQuestion}`,
-              ...draft.pollOptions.map((o, i) => `${i + 1}. ${o}`)
-            );
-          }
+          const previewHtml = formatChannelUpdateHtml(draft);
+          const channelButtons = buildChannelButtonsForDraft(draft).inline_keyboard;
 
           pmRes = await tgSendPhotoOrText({
             token,
             chatId: adminId,
-            caption: pmLines.join('\n').slice(0, 1024),
+            caption: previewHtml,
             draftId: draft.id,
             imageUrl,
+            parseMode: 'HTML',
             replyMarkup: {
               inline_keyboard: [
+                ...channelButtons,
                 [{ text: '✅ Approve & Post (Channel + Group)', callback_data: `approve:${draft.id}` }],
                 [
                   { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
@@ -850,6 +843,26 @@ export async function runExecutiveBrainCycle(params: {
               ],
             },
           });
+          if (pmRes.ok) {
+            const thoughtLines = [
+              `🧠 AI Brain Decision: ${action}`,
+              `Soch: ${reasoningHinglish}`,
+            ];
+            if (draft.pollQuestion && draft.pollOptions.length >= 2) {
+              thoughtLines.push(
+                '',
+                `📊 Poll: ${draft.pollQuestion}`,
+                ...draft.pollOptions.map((o, i) => `${i + 1}. ${o}`)
+              );
+            }
+            await tgJson(token, 'sendMessage', {
+              chat_id: adminId,
+              text: thoughtLines.join('\n'),
+              ...(pmRes.messageId
+                ? { reply_parameters: { message_id: pmRes.messageId, allow_sending_without_reply: true } }
+                : {}),
+            });
+          }
         }
 
         draft.adminPmSent = pmRes.ok;

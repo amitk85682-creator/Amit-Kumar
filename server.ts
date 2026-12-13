@@ -11,6 +11,7 @@ import {
 } from './server/ai.ts';
 import {
   extractPublicTelegramHandle,
+  resolveVisualBackdropForTopic,
   runLiveScout,
   verifyPublicTelegramChannel,
 } from './server/scout.ts';
@@ -28,9 +29,9 @@ import {
 } from './server/memoryBridge.ts';
 import { runExecutiveBrainCycle } from './server/executiveBrain.ts';
 import {
-  buildOfficialFlimfyBoxButtons,
+  buildChannelButtonsForDraft,
   cleanOneLineHinglishHook,
-  FLIMFYBOX_CHANNEL_URL,
+  formatChannelUpdateHtml,
   formatCinemaMinimalHtml,
 } from './server/cinemaMinimal.ts';
 import { lookupRichMovieInFlimfyBoxDb } from './server/dostGrounding.ts';
@@ -135,8 +136,7 @@ function buildAdminPmCaption(draft: DraftItem): string {
 }
 
 function buildChannelPhotoCaption(draft: DraftItem): string {
-  const raw = `${draft.kicker}\n${draft.headline}\n\n${draft.caption}`;
-  return raw.length > 1024 ? `${raw.slice(0, 1023)}…` : raw;
+  return formatChannelUpdateHtml(draft);
 }
 
 async function fetchOriginalPosterBuffer(
@@ -251,17 +251,13 @@ async function sendDraftToAdminPmForApproval(draft: DraftItem, posterBuffer: Buf
   if (!token || !adminId) return false;
 
   const isDbSpotlight = draft.brainAction === 'SPOTLIGHT_DB_MOVIE';
-  const parseMode = isDbSpotlight ? 'HTML' : draft.captionParseMode;
-  const caption = isDbSpotlight ? draft.caption.slice(0, 1024) : buildAdminPmCaption(draft);
+  const parseMode = 'HTML' as const;
+  const caption = isDbSpotlight ? draft.caption.slice(0, 1024) : formatChannelUpdateHtml(draft);
+  const channelButtons = buildChannelButtonsForDraft(draft).inline_keyboard;
 
   const replyMarkup = {
     inline_keyboard: [
-      ...(isDbSpotlight && draft.downloadUrl
-        ? [
-            [{ text: '📤 Click Here To Download 📤', url: draft.downloadUrl }],
-            [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
-          ]
-        : []),
+      ...channelButtons,
       [
         {
           text: '✅ Approve & Post (Channel + Group)',
@@ -301,18 +297,43 @@ async function sendDraftToAdminPmForApproval(draft: DraftItem, posterBuffer: Buf
     return true;
   }
 
-  if (!posterBuffer) return false;
+  if (posterBuffer) {
+    await telegramSendPhotoMultipart({
+      token,
+      chatId: adminId,
+      posterBuffer,
+      filename: `flimfybox-${draft.id}.png`,
+      caption,
+      parseMode,
+      replyMarkup,
+    });
+    return true;
+  }
 
-  await telegramSendPhotoMultipart({
-    token,
-    chatId: adminId,
-    posterBuffer,
-    filename: `flimfybox-${draft.id}.png`,
-    caption,
-    parseMode,
-    replyMarkup,
-  });
-  return true;
+  const fallbackImg =
+    draft.posterUrl ||
+    (await resolveVisualBackdropForTopic({
+      title: `${draft.headline} ${draft.sourceTitle}`,
+      sourceUrl: draft.sourceUrl,
+    }));
+  if (fallbackImg) {
+    const orig = await fetchOriginalPosterBuffer(fallbackImg);
+    if (orig) {
+      await telegramSendPhotoMultipart({
+        token,
+        chatId: adminId,
+        posterBuffer: orig.buffer,
+        filename: `visual-${draft.id}.${orig.ext}`,
+        mimeType: orig.mime,
+        caption,
+        parseMode,
+        replyMarkup,
+      });
+      return true;
+    }
+  }
+
+  return false;
 }
 
 async function telegramSendPollSafe(params: {
@@ -417,17 +438,23 @@ async function publishDraftWithPhotoToChannel(
   }
 
   const isDbSpotlight = draft.brainAction === 'SPOTLIGHT_DB_MOVIE';
-  const parseMode = isDbSpotlight ? 'HTML' : draft.captionParseMode;
+  const parseMode = 'HTML' as const;
   const caption = isDbSpotlight ? draft.caption.slice(0, 1024) : buildChannelPhotoCaption(draft);
-  const replyMarkup =
-    isDbSpotlight && draft.downloadUrl
-      ? buildOfficialFlimfyBoxButtons(draft.downloadUrl)
-      : draft.downloadUrl && draft.downloadLabel
-        ? { inline_keyboard: [[{ text: draft.downloadLabel, url: draft.downloadUrl }]] }
-        : undefined;
+  const replyMarkup = buildChannelButtonsForDraft(draft);
 
-  // Fetch original poster bytes ONCE so both Channel and Group receive the exact same clean image simultaneously
-  const origPoster = isDbSpotlight && draft.posterUrl ? await fetchOriginalPosterBuffer(draft.posterUrl) : null;
+  // Fetch original DB poster or resolved TMDB/YouTube visual ONCE so both Channel and Group receive the exact same clean image
+  let effectivePosterUrl = draft.posterUrl;
+  if (!isDbSpotlight && !posterBuffer && !effectivePosterUrl && draft.brainAction !== 'POST_FUNNY_POLL_OR_DEBATE') {
+    effectivePosterUrl = await resolveVisualBackdropForTopic({
+      title: `${draft.headline} ${draft.sourceTitle}`,
+      sourceUrl: draft.sourceUrl,
+    });
+    if (effectivePosterUrl) draft.posterUrl = effectivePosterUrl;
+  }
+  const origPoster =
+    (isDbSpotlight || !posterBuffer) && effectivePosterUrl
+      ? await fetchOriginalPosterBuffer(effectivePosterUrl)
+      : null;
 
   const deliverToSingleChat = async (chatId: string, label: string): Promise<SingleChatDeliveryResult> => {
     if (!chatId) {
@@ -435,7 +462,7 @@ async function publishDraftWithPhotoToChannel(
     }
     try {
       let messageId: number | undefined;
-      if (isDbSpotlight && draft.posterUrl) {
+      if ((isDbSpotlight || !posterBuffer) && effectivePosterUrl) {
         if (origPoster) {
           const sent = await telegramSendPhotoMultipart({
             token,
@@ -452,17 +479,14 @@ async function publishDraftWithPhotoToChannel(
           const sent = await telegramSendPhotoUrl({
             token,
             chatId,
-            photoUrl: draft.posterUrl,
+            photoUrl: effectivePosterUrl,
             caption,
             parseMode,
             replyMarkup,
           });
           messageId = sent.messageId;
         }
-      } else {
-        if (!posterBuffer) {
-          return { target: chatId, delivered: false, error: 'Poster PNG image is required.' };
-        }
+      } else if (posterBuffer) {
         const sent = await telegramSendPhotoMultipart({
           token,
           chatId,
@@ -473,6 +497,24 @@ async function publishDraftWithPhotoToChannel(
           replyMarkup,
         });
         messageId = sent.messageId;
+      } else {
+        // Clean formatted HTML text fallback (only for text debates with no poster)
+        const textRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: caption.slice(0, 4096),
+            parse_mode: 'HTML',
+            reply_markup: replyMarkup,
+          }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!textRes.ok) {
+          throw new Error(`Telegram sendMessage failed: ${await textRes.text()}`);
+        }
+        const parsed = (await textRes.json()) as { result?: { message_id?: number } };
+        messageId = parsed.result?.message_id;
       }
 
       let pollDelivered = false;

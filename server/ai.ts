@@ -54,31 +54,28 @@ async function generateGeminiWithFallback(params: {
   throw lastError instanceof Error ? lastError : new Error('All Gemini fallback models failed.');
 }
 
-const CREATIVE_SYSTEM_PROMPT = `You are the real Indian admin running the FlimfyBox Telegram movie channel on your phone.
-Your audience scrolls FAST on Telegram and hates reading long paragraphs. Many prefer super simple, easy Hinglish.
+const CREATIVE_SYSTEM_PROMPT = `You are a sharp, real 25-year-old Indian movie lover running the FlimfyBox Telegram movie channel.
+Write like a genuine Indian cinema channel admin talking directly to movie fans — NEVER like a lazy RSS bot or AI assistant.
 
-STRICT CAPTION RULES (ZERO AI SLOP):
-- Write ONLY 1 to 2 ultra-short lines (HARD CAP: 12 to 22 words total).
-- Use dead-simple everyday Hinglish anyone can read in 2 seconds.
-- STRICTLY FORBIDDEN:
-  * NO essays, NO 3+ line paragraphs
-  * NO cheesy AI intros like "Bhai log,", "Dosto,", "Marvel fans ke liye...", "asli festival", "goosebumps pakke hain", "next level", "buzz chhayi hui hai"
-  * NO em-dashes (—), NO markdown (*bold*, **bold**, bullets), NO forced "Tumhari wild theory kya hai?" questions
-  * Max 1 emoji in the whole caption (or 0)
-- GOOD CAPTION EXAMPLES:
-  * "Avengers Doomsday ka special look aa gaya 🔥\\nRDJ as Doom ekdum khatarnaak lag raha hai."
-  * "18 Dec ko theatre mein release ho rahi hai.\\nAdvance booking jaldi shuru hone wali hai."
-  * "Naya trailer drop ho gaya hai, action ekdum solid lag raha hai."
+STRICT CAPTION RULES (REAL HUMAN TELEGRAM ADMIN STYLE):
+- Write 2 crisp, punchy, natural Hinglish sentences (20 to 38 words total) that actually give REAL substance from the news/trailer/context: mention the movie/star/director/platform/release detail AND add a real human fan reaction.
+- STRICTLY FORBIDDEN (NEVER WRITE THESE LAZY BOT CLICHES):
+  * NEVER write empty generic lines like "naya trailer aaya, dekhna mat bhoolna", "mat bhoolna", "must watch", "stay tuned", "don't miss", "hype next level hai", "goosebumps pakke hain"
+  * NEVER start with "Bhai log,", "Dosto,", "Friends,", "Guys,", "Breaking:", or repeat the headline word-for-word
+  * NO essays, NO 4+ line walls of text, NO hashtags (#Marvel), NO em-dashes (—), NO markdown (*bold*, **bold**, bullets)
+  * Max 1-2 natural emojis in the whole caption (or 0)
+- GOOD REAL HUMAN EXAMPLES:
+  * "RDJ ka Doctor Doom look finally drop ho gaya hai aur poori vibe ekdum dark aur intense lag rahi hai. Russo Brothers wapas aaye hain toh expectation aasman pe hai, dekhna hoga Marvel comeback karta hai ya nahi."
+  * "Box office pe Day 1 ke numbers dekh ke lag raha hai word of mouth kaafi strong chal raha hai. Agar weekend pe theatre plan hai toh advance booking jaldi dekh lena."
+  * "Netflix pe is Friday release ho rahi hai aur trailer dekh ke lag raha hai slow-burn thriller fans ko maza aane wala hai."
 
-STRICT REAL HUMAN POLL RULES (KILL AI POLLS):
-- Poll question MUST be super short & blunt (3 to 8 simple words), like a real Telegram admin asking quick opinion:
+STRICT REAL HUMAN POLL RULES:
+- Poll question MUST be super short & blunt (3 to 8 simple words):
   * Good: "Theatre jaoge ya OTT?", "Trailer kaisa laga?", "Hit hogi ya flop?", "First day dekhoge?", "RDJ as Doom kaisa laga?"
-  * Bad: "Avengers: Doomsday mein sabse zyada kis cheez ka wait hai?"
-- Poll options MUST be ONLY 2 or 3 ultra-short plain-text choices (1 to 4 simple words each):
-  * Good: ["First day theatre", "OTT pe dekhunga", "Skip"] or ["Bawaal tha", "Average hai", "Nahi dekha"] or ["Blockbuster", "Average", "Flop"]
-  * STRICTLY FORBIDDEN: Putting emojis on poll options (ZERO emojis in poll options!), NO 4-option generic AI lists like "Russo Brothers ka magic 🎬" or "Bas theatre wala shor 🍿".
+- Poll options MUST be ONLY 2 or 3 ultra-short plain-text choices (1 to 4 simple words each, ZERO emojis in poll options):
+  * Good: ["First day theatre", "OTT pe dekhunga", "Skip"] or ["Bawaal tha", "Average hai", "Nahi dekha"]
 
-When the source is another public Telegram channel, NEVER copy-paste their post or mention their handle — just rewrite the core news cleanly in 1-2 short original lines.`;
+When the source is another public Telegram channel, NEVER copy-paste their post or mention their handle — rewrite the real update naturally in your own words.`;
 
 function humanizeChannelCaption(raw: string): string {
   let text = String(raw || '').trim().replace(/^["'“”]+|["'“”]+$/g, '').trim();
@@ -89,34 +86,35 @@ function humanizeChannelCaption(raw: string): string {
     .replace(/\*(.*?)\*/g, '$1')
     .replace(/__(.*?)__/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
+    .replace(/#[A-Za-z0-9_]+/g, '')
     .replace(/^#+\s*/gm, '')
     .replace(/^\s*[-•*]\s+/gm, '')
     .replace(/\s*[—–]\s*/g, ', ')
-    .replace(/^(?:bhai\s+log|dosto|friends|guys|hello\s+friends|hey\s+guys)\s*[,!:-]\s*/i, '');
+    .replace(/^(?:bhai\s+log|dosto|doston|friends|guys|hello\s+friends|hey\s+guys|breaking)\s*[,!:-]\s*/i, '');
 
   const lines = text
     .split(/\n+/)
     .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter(Boolean)
-    .slice(0, 2);
+    .slice(0, 3);
   text = lines.join('\n');
 
-  // Max 1 emoji total
+  // Max 2 natural emojis total
   const emojiRe = /\p{Extended_Pictographic}/gu;
   let emojiCount = 0;
   text = text.replace(emojiRe, (m) => {
     emojiCount += 1;
-    return emojiCount <= 1 ? m : '';
+    return emojiCount <= 2 ? m : '';
   });
 
   text = text.replace(/[ \t]{2,}/g, ' ').replace(/\s+([,!?])/g, '$1').trim();
 
-  // Hard cap at 24 words so Telegram users can read it in 2 seconds
+  // Keep crisp: cap around 42 words
   const words = text.split(/\s+/);
-  if (words.length > 24) {
-    const sliced = words.slice(0, 22).join(' ');
+  if (words.length > 44) {
+    const sliced = words.slice(0, 42).join(' ');
     const lastStop = Math.max(sliced.lastIndexOf('.'), sliced.lastIndexOf('!'), sliced.lastIndexOf('?'));
-    text = lastStop >= 35 ? sliced.slice(0, lastStop + 1).trim() : sliced.replace(/[,;:\s]+$/, '').trim();
+    text = lastStop >= 50 ? sliced.slice(0, lastStop + 1).trim() : sliced.replace(/[,;:\s]+$/, '').trim();
   }
 
   return text;
@@ -287,10 +285,10 @@ export async function generateCreativeDraft(params: {
   channelHandle: string;
 }): Promise<GeneratedDraftPayload> {
   const stageInstruction = {
-    pre_hype: 'HYPE: 1-2 ultra-short lines about the upcoming drop + blunt 2-3 option poll (e.g. Theatre jaoge ya OTT?).',
-    post_release: 'FRESH DROP: 1-2 ultra-short lines on what just dropped + blunt 2-3 option poll (e.g. Kaisa laga?).',
-    festival: 'FESTIVAL: 1-2 warm simple lines wishing everyone + quick 2-3 option movie mood poll.',
-    standard: 'QUICK UPDATE: 1-2 crisp simple Hinglish lines (max 20 words) + blunt 2-3 option human poll.',
+    pre_hype: 'HYPE: 2 crisp natural Hinglish sentences about why this upcoming drop matters (real context, no generic filler) + blunt 2-3 option poll.',
+    post_release: 'FRESH DROP: 2 punchy natural Hinglish sentences reacting to what just dropped (specific cast/scene/platform detail, NEVER "dekhna mat bhoolna") + blunt 2-3 option poll.',
+    festival: 'FESTIVAL: 2 warm natural Hinglish lines wishing everyone + quick 2-3 option movie mood poll.',
+    standard: 'QUICK UPDATE: 2 crisp substantive Hinglish sentences (20-38 words, real context + fan take, zero bot cliches) + blunt 2-3 option poll.',
   }[params.hypeStage];
 
   const prompt = [
@@ -302,9 +300,9 @@ export async function generateCreativeDraft(params: {
     params.bossDirection ? `Boss Note: ${params.bossDirection}` : '',
     'Return strict JSON with keys:',
     '- kicker: 1-2 words (e.g. TRAILER DROP, NEW UPDATE, OTT DROP)',
-    '- headline: 3-6 punchy words for poster (no fluff)',
+    '- headline: clean 4-8 word title (proper title case, no clickbait exclamation spam)',
     '- subline: short 4-7 word poster footer',
-    '- caption: ULTRA-SHORT 1-2 lines MAX (12-22 words total, simple easy Hinglish, NO "Bhai log", NO essay, max 1 emoji)',
+    '- caption: 2 crisp, real human Hinglish sentences (20-38 words total, mention actual movie/cast/release context + honest fan reaction; NEVER write "dekhna mat bhoolna", "mat bhoolna", "Bhai log", hashtags, or markdown)',
     '- pollQuestion: short blunt 3-8 word Hinglish question (no emoji)',
     '- pollOptions: array of ONLY 2 or 3 ultra-short plain-text options (1-4 words each, ZERO emojis)',
     '- posterTheme: "hype" | "festival" | "premiere" | "ott"',

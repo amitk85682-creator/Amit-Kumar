@@ -164,3 +164,122 @@ export function buildOfficialFlimfyBoxButtons(watchUrl: string): {
     ],
   };
 }
+
+export interface ChannelUpdateDraftInput {
+  brainAction?: string;
+  sourceCategory?: string;
+  sourceUrl?: string;
+  kicker?: string;
+  headline: string;
+  caption: string;
+  captionParseMode?: 'HTML';
+  pollQuestion?: string;
+  pollOptions?: string[];
+  downloadLabel?: string;
+  downloadUrl?: string;
+}
+
+function pickCategoryEmoji(draft: ChannelUpdateDraftInput): string {
+  if (draft.brainAction === 'POST_FUNNY_POLL_OR_DEBATE') return '🍿';
+  switch (draft.sourceCategory) {
+    case 'trailer':
+      return '🎬';
+    case 'ott':
+      return '📺';
+    case 'anime':
+      return '⚡';
+    case 'festival':
+      return '🎉';
+    case 'bollywood':
+    case 'hollywood':
+    case 'tmdb':
+      return '🔥';
+    default:
+      return '🎬';
+  }
+}
+
+export function formatChannelUpdateHtml(draft: ChannelUpdateDraftInput): string {
+  // DB Movie Spotlight already uses the exact Cinema Minimal HTML template
+  if (draft.brainAction === 'SPOTLIGHT_DB_MOVIE' || draft.captionParseMode === 'HTML') {
+    if (draft.caption.includes('<blockquote>')) {
+      return draft.caption.slice(0, 1024);
+    }
+  }
+
+  const emoji = pickCategoryEmoji(draft);
+  const cleanTitle = escapeTelegramHtml(
+    String(draft.headline || '')
+      .replace(/^[\p{Extended_Pictographic}\s]+/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+
+  const cleanBody = escapeTelegramHtml(
+    String(draft.caption || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\*\*(.*?)\*\*/g, '$1')
+      .replace(/\*(.*?)\*/g, '$1')
+      .replace(/\r\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+  );
+
+  const hasPoll = Boolean(draft.pollQuestion && draft.pollOptions && draft.pollOptions.length >= 2);
+  const lines: string[] = [];
+  if (cleanTitle) {
+    lines.push(`${emoji} <b>${cleanTitle}</b>`, '');
+  }
+  if (cleanBody) {
+    lines.push(`<blockquote>${cleanBody}</blockquote>`);
+  }
+  if (hasPoll) {
+    lines.push('', '👇 <i>Neeche poll mein apna vote daalo</i>');
+  }
+
+  const joined = lines.join('\n').trim();
+  return joined.length > 1024 ? `${joined.slice(0, 1020)}…` : joined;
+}
+
+export function buildChannelButtonsForDraft(draft: ChannelUpdateDraftInput): {
+  inline_keyboard: Array<Array<{ text: string; url: string }>>;
+} {
+  if (draft.brainAction === 'SPOTLIGHT_DB_MOVIE' && draft.downloadUrl) {
+    return buildOfficialFlimfyBoxButtons(draft.downloadUrl);
+  }
+  if (draft.downloadUrl && draft.downloadLabel) {
+    return {
+      inline_keyboard: [
+        [{ text: draft.downloadLabel, url: draft.downloadUrl }],
+        [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
+      ],
+    };
+  }
+
+  const url = String(draft.sourceUrl || '').trim();
+  if (/^https?:\/\/(www\.)?(youtube\.com\/watch|youtu\.be\/)/i.test(url)) {
+    return {
+      inline_keyboard: [
+        [{ text: '▶ Watch Official Video', url }],
+        [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
+      ],
+    };
+  }
+
+  if (
+    url.startsWith('https://') &&
+    !/timeanddate\.com|t\.me\/FlimfyBox/i.test(url)
+  ) {
+    return {
+      inline_keyboard: [
+        [{ text: '🔗 Full Update', url }],
+        [{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }],
+      ],
+    };
+  }
+
+  return {
+    inline_keyboard: [[{ text: 'Join Channel', url: FLIMFYBOX_CHANNEL_URL }]],
+  };
+}
+

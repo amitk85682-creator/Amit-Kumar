@@ -9,9 +9,10 @@ import {
   type TelegramMessagePayload,
 } from './bossPmStudio.ts';
 import {
-  buildOfficialFlimfyBoxButtons,
+  buildChannelButtonsForDraft,
   cleanOneLineHinglishHook,
   FLIMFYBOX_CHANNEL_URL,
+  formatChannelUpdateHtml,
   formatCinemaMinimalHtml,
 } from './cinemaMinimal.ts';
 import { lookupRichMovieInFlimfyBoxDb } from './dostGrounding.ts';
@@ -26,7 +27,7 @@ import {
 } from './memoryBridge.ts';
 import { runExecutiveBrainCycle } from './executiveBrain.ts';
 import { runFullRealMonitorReport } from './monitor.ts';
-import { runLiveScout } from './scout.ts';
+import { resolveVisualBackdropForTopic, runLiveScout } from './scout.ts';
 import {
   isPgStateActive,
   loadDraftPosterPng,
@@ -252,11 +253,7 @@ async function tgSendPollSafe(params: {
 }
 
 function buildAutonomousChannelCaption(draft: DraftItem): string {
-  if (draft.brainAction === 'SPOTLIGHT_DB_MOVIE') {
-    return draft.caption.slice(0, 1024);
-  }
-  const raw = `${draft.kicker}\n${draft.headline}\n\n${draft.caption}`;
-  return raw.length > 1024 ? `${raw.slice(0, 1023)}…` : raw;
+  return formatChannelUpdateHtml(draft);
 }
 
 function buildAutonomousAdminPmCaption(draft: DraftItem): string {
@@ -392,15 +389,22 @@ async function publishDraftAutonomousToChannel(params: {
     };
   }
 
-  const isDbSpotlight = params.draft.brainAction === 'SPOTLIGHT_DB_MOVIE';
-  const replyMarkup =
-    isDbSpotlight && params.draft.downloadUrl
-      ? buildOfficialFlimfyBoxButtons(params.draft.downloadUrl)
-      : params.draft.downloadUrl && params.draft.downloadLabel
-        ? { inline_keyboard: [[{ text: params.draft.downloadLabel, url: params.draft.downloadUrl }]] }
-        : undefined;
+  const replyMarkup = buildChannelButtonsForDraft(params.draft);
   const caption = buildAutonomousChannelCaption(params.draft);
-  const parseMode = isDbSpotlight ? 'HTML' : params.draft.captionParseMode;
+  const parseMode = 'HTML' as const;
+
+  let resolvedBackdrop =
+    params.backdropUrl || params.draft.posterUrl || draftBackdropCache.get(params.draft.id);
+  if (!resolvedBackdrop && params.draft.brainAction !== 'POST_FUNNY_POLL_OR_DEBATE') {
+    resolvedBackdrop = await resolveVisualBackdropForTopic({
+      title: `${params.draft.headline} ${params.draft.sourceTitle}`,
+      sourceUrl: params.draft.sourceUrl,
+    });
+    if (resolvedBackdrop) {
+      params.draft.posterUrl = resolvedBackdrop;
+      draftBackdropCache.set(params.draft.id, resolvedBackdrop);
+    }
+  }
 
   const sendToTarget = async (chatId: string, label: string) => {
     if (!chatId) {
@@ -411,7 +415,7 @@ async function publishDraftAutonomousToChannel(params: {
       chatId,
       draft: params.draft,
       caption,
-      backdropUrl: params.backdropUrl || params.draft.posterUrl,
+      backdropUrl: resolvedBackdrop,
       parseMode,
       replyMarkup,
     });
@@ -571,6 +575,12 @@ export async function runAutonomousScoutAndDispatch(params: {
       channelHandle: state.channelHandle,
     });
 
+    const resolvedBackdrop = await resolveVisualBackdropForTopic({
+      title: `${generated.headline} ${picked.title}`,
+      sourceUrl: picked.url,
+      existingUrl: picked.backdropUrl,
+    });
+
     const draft: DraftItem = {
       id: `draft_${crypto.randomBytes(5).toString('hex')}`,
       status: 'pending',
@@ -585,15 +595,17 @@ export async function runAutonomousScoutAndDispatch(params: {
       headline: generated.headline,
       subline: generated.subline,
       caption: generated.caption,
+      captionParseMode: 'HTML',
       pollQuestion: generated.pollQuestion,
       pollOptions: generated.pollOptions,
       posterTheme: generated.posterTheme,
       backdropPreset: generated.backdropPreset,
       engineUsed: generated.engineUsed,
+      posterUrl: resolvedBackdrop,
     };
 
-    if (picked.backdropUrl) {
-      draftBackdropCache.set(draft.id, picked.backdropUrl);
+    if (resolvedBackdrop) {
+      draftBackdropCache.set(draft.id, resolvedBackdrop);
     }
 
     state.queue = [draft, ...state.queue].slice(0, 30);
@@ -603,7 +615,7 @@ export async function runAutonomousScoutAndDispatch(params: {
         token: params.token,
         state,
         draft,
-        backdropUrl: picked.backdropUrl,
+        backdropUrl: resolvedBackdrop,
       });
       state.queue[0] = draft;
       saveWorkspace(state);
@@ -619,8 +631,10 @@ export async function runAutonomousScoutAndDispatch(params: {
     }
 
     // Approval mode (or fallback if Autopilot channel post failed) -> 1-Tap Admin PM Preview
+    const channelButtons = buildChannelButtonsForDraft(draft).inline_keyboard;
     const replyMarkup = {
       inline_keyboard: [
+        ...channelButtons,
         [{ text: '✅ Approve & Post (Channel + Group)', callback_data: `approve:${draft.id}` }],
         [
           { text: '🔄 Regenerate', callback_data: `regen:${draft.id}` },
@@ -633,8 +647,9 @@ export async function runAutonomousScoutAndDispatch(params: {
       token: params.token,
       chatId: params.adminId,
       draft,
-      caption: buildAutonomousAdminPmCaption(draft),
-      backdropUrl: picked.backdropUrl,
+      caption: formatChannelUpdateHtml(draft),
+      backdropUrl: resolvedBackdrop,
+      parseMode: 'HTML',
       replyMarkup,
     });
     draft.adminPmSent = pmRes.ok;
@@ -1050,7 +1065,8 @@ async function handleQueueApprovalCallback(params: {
         sourceLabel: item.sourceLabel,
         contextSummary: `Verified live source: ${item.sourceUrl}. Previous headline was "${item.headline}".`,
         hypeStage: item.hypeStage,
-        bossDirection: 'Ultra-short 1-2 simple lines (under 20 words) + blunt 2-3 option plain poll.',
+        bossDirection:
+          'Write 2 crisp, authentic human Hinglish sentences (20-38 words) with real context and fan reaction + blunt 2-3 option plain poll. Zero bot cliches like "dekhna mat bhoolna".',
         brandName: state.brandName,
         channelHandle: state.channelHandle,
       });
@@ -1058,6 +1074,7 @@ async function handleQueueApprovalCallback(params: {
       item.headline = fresh.headline;
       item.subline = fresh.subline;
       item.caption = fresh.caption;
+      item.captionParseMode = 'HTML';
       item.pollQuestion = fresh.pollQuestion;
       item.pollOptions = fresh.pollOptions;
       item.posterTheme = fresh.posterTheme;
@@ -1067,13 +1084,16 @@ async function handleQueueApprovalCallback(params: {
       saveWorkspace(state);
 
       if (params.chatId) {
+        const channelButtons = buildChannelButtonsForDraft(item).inline_keyboard;
         await sendDraftVisualOrText({
           token: params.token,
           chatId: String(params.chatId),
           draft: item,
-          caption: buildAutonomousAdminPmCaption(item),
+          caption: formatChannelUpdateHtml(item),
+          parseMode: 'HTML',
           replyMarkup: {
             inline_keyboard: [
+              ...channelButtons,
               [{ text: '✅ Approve & Post (Channel + Group)', callback_data: `approve:${item.id}` }],
               [
                 { text: '🔄 Regenerate', callback_data: `regen:${item.id}` },

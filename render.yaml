@@ -28,6 +28,10 @@ services:
         sync: false
       - key: TMDB_API_KEY
         sync: false
+      - key: NEWSDATA_API_KEY
+        sync: false
+      - key: GNEWS_API_KEY
+        sync: false
       - key: FLIMFYBOX_API_URL
         sync: false
       - key: FLIMFYBOX_DATABASE_URL

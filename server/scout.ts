@@ -8,12 +8,39 @@ const GOOGLE_NEWS_QUERIES: Array<{ category: SignalCategory; query: string }> = 
   { category: 'anime', query: 'Anime movie India release OR Demon Slayer OR One Piece' },
 ];
 
+const GOOGLE_NEWS_GENERAL_FEEDS: Array<{ label: string; category: SignalCategory; url: string }> = [
+  {
+    label: 'Google News · India Top',
+    category: 'world_news',
+    url: 'https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en',
+  },
+  {
+    label: 'Google News · World',
+    category: 'world_news',
+    url: 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-IN&gl=IN&ceid=IN:en',
+  },
+  {
+    label: 'Google News · Hindi',
+    category: 'world_news',
+    url: 'https://news.google.com/rss?hl=hi&gl=IN&ceid=IN:hi',
+  },
+];
+
+const DIRECT_ENTERTAINMENT_RSS: Array<{ name: string; category: SignalCategory; url: string }> = [
+  { name: 'Bollywood Hungama', category: 'bollywood', url: 'https://www.bollywoodhungama.com/rss/news.xml' },
+  { name: 'Koimoi', category: 'bollywood', url: 'https://www.koimoi.com/feed/' },
+  { name: 'Variety', category: 'hollywood', url: 'https://variety.com/feed/' },
+];
+
 const YOUTUBE_CHANNELS: Array<{ name: string; id: string }> = [
   { name: 'Red Chillies Entertainment', id: 'UCjJKg01HAP01xCLVhDmnLhw' },
   { name: 'Yash Raj Films', id: 'UCbTLwN10NoCU4WDzLf1JMOA' },
   { name: 'T-Series', id: 'UCq-Fj5jknLsUf-MWSy4_brA' },
-  { name: 'Marvel Entertainment', id: 'UCvC4D8onUfXzvjTOM-dBfEA' },
+  { name: 'Prime Video India', id: 'UC4zWG9LccdWGUlF77LZ8toA' },
   { name: 'Netflix India', id: 'UCZSNzBgFub_WWil6TOTYwAg' },
+  { name: 'Marvel Entertainment', id: 'UCvC4D8onUfXzvjTOM-dBfEA' },
+  { name: 'Warner Bros. Pictures', id: 'UCjmJDM5pRKbUlVIzDYYWb6g' },
+  { name: 'Warner Bros. India', id: 'UC2FrJXBb3WVAKZ8jpxkZxlA' },
   { name: 'Sony Pictures India', id: 'UCd1fG61K6mR1A33s2V15L2A' },
 ];
 
@@ -176,8 +203,8 @@ export function getFestivalSignals(nowOverride?: Date): ScoutSignal[] {
 async function fetchGoogleNews(): Promise<ScoutSignal[]> {
   const results: ScoutSignal[] = [];
 
-  await Promise.allSettled(
-    GOOGLE_NEWS_QUERIES.map(async ({ category, query }) => {
+  await Promise.allSettled([
+    ...GOOGLE_NEWS_QUERIES.map(async ({ category, query }) => {
       const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-IN&gl=IN&ceid=IN:en`;
       const res = await fetch(url, {
         headers: { 'User-Agent': 'FlimfyBoxScout/1.0' },
@@ -211,8 +238,144 @@ async function fetchGoogleNews(): Promise<ScoutSignal[]> {
           isVerifiedLive: true,
         });
       }
+    }),
+    ...GOOGLE_NEWS_GENERAL_FEEDS.map(async ({ label, category, url }) => {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'FlimfyBoxScout/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return;
+      const xml = await res.text();
+      const itemMatches = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+      for (const block of itemMatches.slice(0, 2)) {
+        const title = decodeHtmlEntities(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '');
+        const cleanLink = (block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '').trim();
+        const pubRaw = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || '';
+        const descRaw = block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || '';
+        if (!title || !cleanLink.startsWith('https://')) continue;
+        if (!isFreshNewsTimestamp(pubRaw, 48)) continue;
+        const { isHypeEvent, hypeStage } = detectHype(title);
+        results.push({
+          id: makeId('gnews_gen', `${label}_${title}`),
+          source: label,
+          category,
+          title,
+          summary: cleanGoogleNewsDescription(descRaw, title) || title,
+          url: cleanLink,
+          publishedAt: pubRaw ? new Date(pubRaw).toISOString() : new Date().toISOString(),
+          isHypeEvent,
+          hypeStage,
+          isVerifiedLive: true,
+        });
+      }
+    }),
+  ]);
+
+  return results;
+}
+
+async function fetchDirectEntertainmentRss(): Promise<ScoutSignal[]> {
+  const results: ScoutSignal[] = [];
+
+  await Promise.allSettled(
+    DIRECT_ENTERTAINMENT_RSS.map(async (feed) => {
+      const res = await fetch(feed.url, {
+        headers: { 'User-Agent': 'FlimfyBoxScout/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return;
+      const xml = await res.text();
+      const items = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+      for (const block of items.slice(0, 3)) {
+        const title = decodeHtmlEntities(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '');
+        const cleanLink = (block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '').trim();
+        const pubRaw = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || '';
+        const descRaw = block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || '';
+        const mediaImg =
+          block.match(/<media:content[^>]+url="(https:\/\/[^"]+)"/i)?.[1] ||
+          block.match(/<enclosure[^>]+url="(https:\/\/[^"]+)"/i)?.[1];
+        if (!title || !cleanLink.startsWith('https://')) continue;
+        if (!isFreshNewsTimestamp(pubRaw, 48)) continue;
+        const { isHypeEvent, hypeStage } = detectHype(title);
+        results.push({
+          id: makeId('ent_rss', `${feed.name}_${title}`),
+          source: `${feed.name} RSS`,
+          category: feed.category,
+          title,
+          summary: decodeHtmlEntities(descRaw).slice(0, 220) || title,
+          url: cleanLink,
+          publishedAt: pubRaw ? new Date(pubRaw).toISOString() : new Date().toISOString(),
+          isHypeEvent,
+          hypeStage,
+          isVerifiedLive: true,
+          backdropUrl: mediaImg && !/\.svg(\?|$)/i.test(mediaImg) ? mediaImg : undefined,
+        });
+      }
     })
   );
+
+  return results;
+}
+
+async function fetchOptionalJsonNewsApis(): Promise<ScoutSignal[]> {
+  const results: ScoutSignal[] = [];
+  const newsDataKey = process.env.NEWSDATA_API_KEY?.trim();
+  const gnewsKey = process.env.GNEWS_API_KEY?.trim();
+
+  await Promise.allSettled([
+    (async () => {
+      if (!newsDataKey) return;
+      const url = `https://newsdata.io/api/1/latest?apikey=${encodeURIComponent(newsDataKey)}&country=in&category=entertainment&language=en`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        results?: Array<{ title?: string; link?: string; description?: string; pubDate?: string; image_url?: string }>;
+      };
+      for (const art of (data.results || []).slice(0, 4)) {
+        if (!art.title || !art.link?.startsWith('https://')) continue;
+        const { isHypeEvent, hypeStage } = detectHype(art.title);
+        results.push({
+          id: makeId('newsdata', art.link),
+          source: 'NewsData.io API',
+          category: 'bollywood',
+          title: art.title.trim(),
+          summary: (art.description || art.title).slice(0, 220),
+          url: art.link,
+          publishedAt: art.pubDate ? new Date(art.pubDate).toISOString() : new Date().toISOString(),
+          isHypeEvent,
+          hypeStage,
+          isVerifiedLive: true,
+          backdropUrl: art.image_url?.startsWith('https://') ? art.image_url : undefined,
+        });
+      }
+    })(),
+    (async () => {
+      if (!gnewsKey) return;
+      const url = `https://gnews.io/api/v4/top-headlines?category=entertainment&lang=en&country=in&max=4&apikey=${encodeURIComponent(gnewsKey)}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        articles?: Array<{ title?: string; url?: string; description?: string; publishedAt?: string; image?: string }>;
+      };
+      for (const art of (data.articles || []).slice(0, 4)) {
+        if (!art.title || !art.url?.startsWith('https://')) continue;
+        const { isHypeEvent, hypeStage } = detectHype(art.title);
+        results.push({
+          id: makeId('gnews_api', art.url),
+          source: 'GNews.io API',
+          category: 'bollywood',
+          title: art.title.trim(),
+          summary: (art.description || art.title).slice(0, 220),
+          url: art.url,
+          publishedAt: art.publishedAt || new Date().toISOString(),
+          isHypeEvent,
+          hypeStage,
+          isVerifiedLive: true,
+          backdropUrl: art.image?.startsWith('https://') ? art.image : undefined,
+        });
+      }
+    })(),
+  ]);
 
   return results;
 }
@@ -230,7 +393,7 @@ async function fetchYouTubeTrailers(): Promise<ScoutSignal[]> {
       if (!res.ok) return;
       const xml = await res.text();
       const entries = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
-      for (const entry of entries.slice(0, 3)) {
+      for (const entry of entries.slice(0, 2)) {
         const title = decodeHtmlEntities(entry.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '');
         const videoId = (entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1] || '').trim();
         const published = (entry.match(/<published>([^<]+)<\/published>/)?.[1] || '').trim();
@@ -404,54 +567,242 @@ async function fetchTmdbTrending(): Promise<ScoutSignal[]> {
   if (!apiKey) return [];
 
   const results: ScoutSignal[] = [];
-  try {
-    const res = await fetch(
-      `https://api.themoviedb.org/3/trending/movie/day?api_key=${encodeURIComponent(apiKey)}&language=en-US`,
-      { signal: AbortSignal.timeout(9000) }
-    );
+  const isBearer = apiKey.startsWith('eyJ');
+  const fetchTmdb = async (endpoint: string) => {
+    const url = isBearer
+      ? `https://api.themoviedb.org/3${endpoint}`
+      : `https://api.themoviedb.org/3${endpoint}${endpoint.includes('?') ? '&' : '?'}api_key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(url, {
+      headers: isBearer ? { Authorization: `Bearer ${apiKey}` } : undefined,
+      signal: AbortSignal.timeout(9000),
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as {
       results?: Array<{
         id: number;
+        media_type?: string;
         title?: string;
+        name?: string;
         overview?: string;
         release_date?: string;
+        first_air_date?: string;
         popularity?: number;
         backdrop_path?: string;
       }>;
     };
-    for (const movie of (data.results || []).slice(0, 5)) {
+    return data.results || [];
+  };
+
+  try {
+    const [trendingAll, upcomingMovies] = await Promise.all([
+      fetchTmdb('/trending/all/day?language=en-US'),
+      fetchTmdb('/movie/upcoming?language=en-US&region=IN'),
+    ]);
+
+    for (const item of trendingAll.slice(0, 5)) {
+      const title = item.title || item.name;
+      if (!title) continue;
+      const dateStr = item.release_date || item.first_air_date || 'TBA';
+      const mediaType = item.media_type === 'tv' ? 'tv' : 'movie';
+      results.push({
+        id: makeId('tmdb_trend', `${mediaType}_${item.id}`),
+        source: `TMDB Trending (${mediaType === 'tv' ? 'Web Series' : 'Movie'})`,
+        category: 'tmdb',
+        title: `${title} (${dateStr.slice(0, 4)})`,
+        summary: (item.overview || '').slice(0, 220),
+        url: `https://www.themoviedb.org/${mediaType}/${item.id}`,
+        publishedAt: dateStr !== 'TBA' ? dateStr : new Date().toISOString(),
+        isHypeEvent: (item.popularity || 0) > 85,
+        hypeStage: 'standard',
+        isVerifiedLive: true,
+        backdropUrl: item.backdrop_path ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}` : undefined,
+      });
+    }
+
+    for (const movie of upcomingMovies.slice(0, 4)) {
       if (!movie.title) continue;
       results.push({
-        id: makeId('tmdb', `${movie.id}`),
-        source: 'TMDB Free API · Trending',
+        id: makeId('tmdb_upcoming', `${movie.id}`),
+        source: 'TMDB · Upcoming Release',
         category: 'tmdb',
-        title: `${movie.title} (${(movie.release_date || 'TBA').slice(0, 4)})`,
+        title: `${movie.title} (Releases ${movie.release_date || 'Soon'})`,
         summary: (movie.overview || '').slice(0, 220),
         url: `https://www.themoviedb.org/movie/${movie.id}`,
         publishedAt: movie.release_date || new Date().toISOString(),
-        isHypeEvent: (movie.popularity || 0) > 85,
-        hypeStage: 'standard',
+        isHypeEvent: true,
+        hypeStage: 'pre_hype',
         isVerifiedLive: true,
         backdropUrl: movie.backdrop_path ? `https://image.tmdb.org/t/p/w1280${movie.backdrop_path}` : undefined,
       });
     }
   } catch {
-    return [];
+    return results;
   }
+  return results;
+}
+
+async function fetchGoogleTrends(): Promise<ScoutSignal[]> {
+  const results: ScoutSignal[] = [];
+  const geos: Array<{ geo: 'IN' | 'US'; label: string }> = [
+    { geo: 'IN', label: 'Google Trends · India' },
+    { geo: 'US', label: 'Google Trends · Global' },
+  ];
+
+  await Promise.allSettled(
+    geos.map(async ({ geo, label }) => {
+      const res = await fetch(`https://trends.google.com/trending/rss?geo=${geo}`, {
+        headers: { 'User-Agent': 'FlimfyBoxScout/1.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return;
+      const xml = await res.text();
+      const items = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+      for (const block of items.slice(0, 3)) {
+        const title = decodeHtmlEntities(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '');
+        const traffic = decodeHtmlEntities(block.match(/<ht:approx_traffic>([^<]+)<\/ht:approx_traffic>/)?.[1] || '');
+        const newsUrl = (block.match(/<ht:news_item_url>([\s\S]*?)<\/ht:news_item_url>/)?.[1] || '').trim();
+        const newsTitle = decodeHtmlEntities(block.match(/<ht:news_item_title>([\s\S]*?)<\/ht:news_item_title>/)?.[1] || '');
+        const pic = (block.match(/<ht:picture>([\s\S]*?)<\/ht:picture>/)?.[1] || '').trim();
+        if (!title) continue;
+        const safeUrl = newsUrl.startsWith('https://')
+          ? newsUrl
+          : `https://trends.google.com/trending?geo=${geo}`;
+        results.push({
+          id: makeId('gtrend', `${geo}_${title}`),
+          source: label,
+          category: 'trends',
+          title: `${title}${traffic ? ` (${traffic} searches)` : ''}`,
+          summary: newsTitle || `Trending right now on ${label}.`,
+          url: safeUrl,
+          publishedAt: new Date().toISOString(),
+          isHypeEvent: true,
+          hypeStage: 'standard',
+          isVerifiedLive: true,
+          backdropUrl: pic.startsWith('https://') ? pic : undefined,
+        });
+      }
+    })
+  );
+
+  return results;
+}
+
+export function isSafeMemePayload(item: { nsfw?: boolean; spoiler?: boolean; url?: string; title?: string }): boolean {
+  if (item.nsfw || item.spoiler) return false;
+  if (!item.url || !item.url.startsWith('https://')) return false;
+  if (!item.title || item.title.trim().length < 3) return false;
+  return true;
+}
+
+async function fetchViralMemesAndTemplates(): Promise<ScoutSignal[]> {
+  const results: ScoutSignal[] = [];
+
+  await Promise.allSettled([
+    // 1. Meme-API (SFW strictly enforced)
+    (async () => {
+      for (const endpoint of ['https://meme-api.com/gimme/bollywoodmemes', 'https://meme-api.com/gimme']) {
+        const res = await fetch(endpoint, { signal: AbortSignal.timeout(7000) });
+        if (!res.ok) continue;
+        const data = (await res.json()) as {
+          title?: string;
+          postLink?: string;
+          url?: string;
+          nsfw?: boolean;
+          spoiler?: boolean;
+          subreddit?: string;
+        };
+        if (!isSafeMemePayload(data)) continue;
+        results.push({
+          id: makeId('meme_api', data.postLink || data.url || data.title || ''),
+          source: `Meme-API · r/${data.subreddit || 'memes'}`,
+          category: 'meme',
+          title: String(data.title).slice(0, 110),
+          summary: `SFW viral meme from r/${data.subreddit || 'memes'} — ready for relatable Hinglish caption.`,
+          url: data.postLink?.startsWith('https://') ? data.postLink : String(data.url),
+          publishedAt: new Date().toISOString(),
+          isHypeEvent: false,
+          hypeStage: 'standard',
+          isVerifiedLive: true,
+          backdropUrl: data.url,
+        });
+      }
+    })(),
+    // 2. Imgflip Top Trending Meme Templates (landscape/square)
+    (async () => {
+      const res = await fetch('https://api.imgflip.com/get_memes', { signal: AbortSignal.timeout(7000) });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        success?: boolean;
+        data?: { memes?: Array<{ id: string; name: string; url: string; width: number; height: number }> };
+      };
+      const topTemplates = (data.data?.memes || [])
+        .filter((m) => m.url?.startsWith('https://') && m.width >= m.height * 0.85)
+        .slice(0, 2);
+      for (const tpl of topTemplates) {
+        results.push({
+          id: makeId('imgflip', tpl.id),
+          source: 'Imgflip · Trending Template',
+          category: 'meme',
+          title: `Trending Meme Template: ${tpl.name}`,
+          summary: `Popular Imgflip format (${tpl.width}×${tpl.height}) for cinema/OTT banter posts.`,
+          url: `https://imgflip.com/memegenerator/${tpl.id}`,
+          publishedAt: new Date().toISOString(),
+          isHypeEvent: false,
+          hypeStage: 'standard',
+          isVerifiedLive: true,
+          backdropUrl: tpl.url,
+        });
+      }
+    })(),
+    // 3. Know Your Meme RSS
+    (async () => {
+      const res = await fetch('https://knowyourmeme.com/memes.rss', {
+        headers: { 'User-Agent': 'FlimfyBoxScout/1.0' },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!res.ok) return;
+      const xml = await res.text();
+      const items = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+      for (const block of items.slice(0, 2)) {
+        const title = decodeHtmlEntities(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '');
+        const cleanLink = (block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '').trim();
+        const descRaw = block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || '';
+        const thumb = block.match(/src="(https:\/\/[^"]+\.(?:jpg|jpeg|png|webp))"/i)?.[1];
+        if (!title || !cleanLink.startsWith('https://')) continue;
+        results.push({
+          id: makeId('kym', cleanLink),
+          source: 'Know Your Meme RSS',
+          category: 'meme',
+          title,
+          summary: decodeHtmlEntities(descRaw).slice(0, 220) || title,
+          url: cleanLink,
+          publishedAt: new Date().toISOString(),
+          isHypeEvent: false,
+          hypeStage: 'standard',
+          isVerifiedLive: true,
+          backdropUrl: thumb,
+        });
+      }
+    })(),
+  ]);
+
   return results;
 }
 
 export async function runLiveScout(competitorHandles: string[]): Promise<ScoutSignal[]> {
   const festivalSignals = getFestivalSignals();
-  const [news, yt, tg, tmdb] = await Promise.all([
+  const [news, entRss, jsonNews, yt, tg, tmdb, trends, memes] = await Promise.all([
     fetchGoogleNews(),
+    fetchDirectEntertainmentRss(),
+    fetchOptionalJsonNewsApis(),
     fetchYouTubeTrailers(),
     fetchPublicTelegramChannels(competitorHandles),
     fetchTmdbTrending(),
+    fetchGoogleTrends(),
+    fetchViralMemesAndTemplates(),
   ]);
 
-  const merged = [...festivalSignals, ...yt, ...tmdb, ...news, ...tg];
+  const merged = [...festivalSignals, ...yt, ...tmdb, ...entRss, ...news, ...jsonNews, ...trends, ...memes, ...tg];
 
   // Deduplicate by ID and sort hype/festival first
   const seen = new Set<string>();
@@ -468,7 +819,7 @@ export async function runLiveScout(competitorHandles: string[]): Promise<ScoutSi
     return 0;
   });
 
-  return unique.slice(0, 28);
+  return unique.slice(0, 60);
 }
 
 function extractYouTubeVideoId(url?: string): string | null {

@@ -41,6 +41,7 @@ import {
   inspectImageBufferDimensions,
   isCredibleEntertainmentHeadline,
   isFreshNewsTimestamp,
+  isSafeMemePayload,
   pickBestTmdbMovieOrTvBackdrop,
 } from './scout.ts';
 
@@ -1032,6 +1033,26 @@ export function runMatrixSimulation(liveState?: WorkspaceState): MatrixSimulatio
           passed: fakeAvail.includes('nahi hai') && !leakedUrl.includes('https://'),
           actual: `missingOverride="${fakeAvail}" | strippedUrl="${leakedUrl}"`,
           details: 'Guarantees Movie-Dost never posts fake download claims or raw spam links.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'A7',
+      'Military Hard Gates',
+      'SFW Meme Gate blocks NSFW, spoiler, and non-HTTPS meme payloads',
+      'Rejects nsfw=true, spoiler=true, http:// URLs; accepts clean HTTPS SFW memes',
+      () => {
+        const blockNsfw = isSafeMemePayload({ nsfw: true, spoiler: false, url: 'https://i.redd.it/a.jpg', title: 'Test' });
+        const blockSpoiler = isSafeMemePayload({ nsfw: false, spoiler: true, url: 'https://i.redd.it/a.jpg', title: 'Test' });
+        const blockHttp = isSafeMemePayload({ nsfw: false, spoiler: false, url: 'http://i.redd.it/a.jpg', title: 'Test' });
+        const allowClean = isSafeMemePayload({ nsfw: false, spoiler: false, url: 'https://i.redd.it/a.jpg', title: 'Bollywood meme' });
+        return {
+          passed: !blockNsfw && !blockSpoiler && !blockHttp && allowClean,
+          actual: `nsfw=${blockNsfw}, spoiler=${blockSpoiler}, http=${blockHttp}, clean=${allowClean}`,
+          details: 'Ensures Meme-API integration never pulls NSFW or spoiler images.',
         };
       }
     )

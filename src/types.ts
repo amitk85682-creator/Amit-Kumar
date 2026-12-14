@@ -10,7 +10,10 @@ export type SignalCategory =
   | 'trailer'
   | 'tmdb'
   | 'competitor'
-  | 'festival';
+  | 'festival'
+  | 'trends'
+  | 'meme'
+  | 'world_news';
 
 export type HypeStage = 'pre_hype' | 'post_release' | 'festival' | 'standard';
 

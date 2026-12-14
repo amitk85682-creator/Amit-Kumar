@@ -22,6 +22,9 @@ const CATEGORY_TABS: Array<{ id: 'all' | SignalCategory; label: string }> = [
   { id: 'anime', label: 'Anime' },
   { id: 'tmdb', label: 'TMDB' },
   { id: 'competitor', label: 'Telegram Channels' },
+  { id: 'trends', label: 'Google Trends' },
+  { id: 'meme', label: 'Memes & Viral' },
+  { id: 'world_news', label: 'India / World News' },
 ];
 
 export function ScoutView({

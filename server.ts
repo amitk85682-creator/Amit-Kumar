@@ -17,16 +17,23 @@ import {
 } from './server/scout.ts';
 import { runFullRealMonitorReport } from './server/monitor.ts';
 import {
+  buildPreferenceGuidanceForDraft,
   getRecentMovieRecs7d,
   getTodayIstDate,
   isTopicInMemory7d,
   maybeSendGroupBridgeTeaser,
   normalizeGroupBridge,
   pruneMemory7d,
+  rankSignalsByPreference,
+  recordBossFeedback,
   recordGroupChatter24h,
+  recordGroupConversationTurn,
+  recordGroupMemberInteraction,
   recordMemory7d,
   recordMissingMovieRequest,
+  upsertActiveEvent,
 } from './server/memoryBridge.ts';
+import { runMatrixSimulation } from './server/matrixSimulation.ts';
 import { runExecutiveBrainCycle } from './server/executiveBrain.ts';
 import {
   buildChannelButtonsForDraft,
@@ -809,12 +816,24 @@ async function startServer() {
     }
   });
 
-  // 2E. Clear 7-Day No-Repeat Memory
-  app.post('/api/memory/clear', (_req, res) => {
+  // 2E. Clear 7-Day No-Repeat Memory (and optionally working events/turns)
+  app.post('/api/memory/clear', (req, res) => {
     const state = loadWorkspace();
+    const clearAll = Boolean((req.body as { all?: boolean })?.all);
     state.memory7d = [];
+    state.activeEvents = [];
+    if (clearAll) {
+      state.groupConversationLog = [];
+    }
     saveWorkspace(state);
     res.json({ state: sanitizeStateForClient(state) });
+  });
+
+  // 2F. Matrix-Level Memory & Decision Simulation Audit
+  app.post('/api/memory/simulate-matrix', (_req, res) => {
+    const state = loadWorkspace();
+    const report = runMatrixSimulation(state);
+    res.json(report);
   });
 
   // 2E-2. Lightweight live Groq API key verification (no Telegram side-effects, never exposes key)
@@ -1138,11 +1157,18 @@ async function startServer() {
         recentlyCovered: isTopicInMemory7d(state.memory7d, {
           topic: sig.title,
           sourceUrl: sig.url,
+          kind: sig.category === 'trailer' ? 'trailer' : 'news',
+          stage: sig.hypeStage,
+          channelScope: 'channel',
         }),
       }));
-      // Prioritize fresh uncovered signals first while keeping covered ones visible for audit
+      // Prioritize fresh uncovered signals first (ranked by Boss preference), while keeping covered ones visible
+      const freshUncovered = rankSignalsByPreference(
+        tagged.filter((s) => !s.recentlyCovered),
+        state.editorialMemory
+      ).map((r) => r.signal);
       const signals = [
-        ...tagged.filter((s) => !s.recentlyCovered),
+        ...freshUncovered,
         ...tagged.filter((s) => s.recentlyCovered),
       ];
       state.lastSignals = signals;
@@ -1213,6 +1239,7 @@ async function startServer() {
         contextSummary: liveSignal.summary,
         hypeStage: liveSignal.hypeStage,
         bossDirection: body.bossDirection ? String(body.bossDirection).slice(0, 300) : undefined,
+        preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
         brandName: state.brandName,
         channelHandle: state.channelHandle,
       });
@@ -1313,7 +1340,17 @@ async function startServer() {
             kind: item.sourceCategory === 'trailer' ? 'trailer' : 'news',
             topic: item.sourceTitle || item.headline,
             sourceUrl: item.sourceUrl,
+            stage: item.hypeStage,
+            channelScope: 'channel',
           });
+          if (item.hypeStage !== 'standard') {
+            state.activeEvents = upsertActiveEvent(state.activeEvents, {
+              topic: item.sourceTitle || item.headline,
+              stage: item.hypeStage,
+              sourceUrl: item.sourceUrl,
+              notes: 'Published via Autopilot',
+            });
+          }
         }
       }
 
@@ -1400,6 +1437,22 @@ async function startServer() {
                   : 'news',
             topic: item.sourceTitle || item.headline,
             sourceUrl: item.sourceUrl,
+            stage: item.hypeStage,
+            channelScope: 'channel',
+          });
+          if (item.hypeStage !== 'standard') {
+            state.activeEvents = upsertActiveEvent(state.activeEvents, {
+              topic: item.sourceTitle || item.headline,
+              stage: item.hypeStage,
+              sourceUrl: item.sourceUrl,
+              notes: 'Approved via Dashboard',
+            });
+          }
+          state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+            outcome: 'approved',
+            topic: item.sourceTitle || item.headline,
+            category: item.sourceCategory,
+            brainAction: item.brainAction,
           });
         } catch (err) {
           res.status(502).json({
@@ -1437,6 +1490,12 @@ async function startServer() {
         item.adminPmSent = true;
       } else if (action === 'skip') {
         item.status = 'skipped';
+        state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+          outcome: 'skipped',
+          topic: item.sourceTitle || item.headline,
+          category: item.sourceCategory,
+          brainAction: item.brainAction,
+        });
       } else if (action === 'restore') {
         item.status = 'pending';
       } else if (action === 'update' && updates) {
@@ -1470,6 +1529,12 @@ async function startServer() {
         }
       } else if (action === 'regenerate') {
         assertVerifiedLiveDraft(item);
+        state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+          outcome: 'regenerated',
+          topic: item.sourceTitle || item.headline,
+          category: item.sourceCategory,
+          brainAction: item.brainAction,
+        });
         if (item.brainAction === 'SPOTLIGHT_DB_MOVIE') {
           const movie = await lookupRichMovieInFlimfyBoxDb(item.sourceTitle);
           const fresh = await generateCreativeDraft({
@@ -1503,6 +1568,7 @@ async function startServer() {
             bossDirection:
               bossDirection ||
               'Make it ultra-short (1-2 simple lines, under 20 words) with a fresh blunt 2-3 option poll and zero emojis on poll options.',
+            preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
             brandName: state.brandName,
             channelHandle: state.channelHandle,
           });
@@ -1587,13 +1653,23 @@ async function startServer() {
         return;
       }
 
+      const authorName = String(body.authorName || 'Aarav').slice(0, 32);
+      const memberProfile = state.editorialMemory?.regularMembers.find(
+        (m) => m.name.toLowerCase() === authorName.toLowerCase()
+      );
+      const persistedHistory =
+        Array.isArray(body.history) && body.history.length > 0
+          ? body.history.slice(-6)
+          : (state.groupConversationLog || []).slice(-6);
+
       const result = await generateMovieDostReply({
-        authorName: String(body.authorName || 'Aarav').slice(0, 32),
+        authorName,
         message: message.slice(0, 600),
-        history: Array.isArray(body.history) ? body.history.slice(-6) : [],
+        history: persistedHistory,
         config: state.dostConfig,
         signals: state.lastSignals,
         recentMovieRecs7d: getRecentMovieRecs7d(state.memory7d),
+        memberProfile,
         brandName: state.brandName,
         forceReply: Boolean(body.forceReply),
       });
@@ -1607,20 +1683,46 @@ async function startServer() {
         state.recentGroupChatter24h = recordGroupChatter24h(
           state.recentGroupChatter24h,
           message,
-          String(body.authorName || 'Aarav')
+          authorName
         );
+        state.groupConversationLog = recordGroupConversationTurn(state.groupConversationLog, {
+          sender: 'member',
+          authorName,
+          text: message,
+        });
+        state.editorialMemory = recordGroupMemberInteraction(state.editorialMemory, {
+          authorName,
+          message,
+        });
         saveWorkspace(state);
       } else if (result.action === 'replied') {
         state.recentGroupChatter24h = recordGroupChatter24h(
           state.recentGroupChatter24h,
           message,
-          String(body.authorName || 'Aarav')
+          authorName
         );
+        state.groupConversationLog = recordGroupConversationTurn(state.groupConversationLog, {
+          sender: 'member',
+          authorName,
+          text: message,
+        });
+        if (result.reply) {
+          state.groupConversationLog = recordGroupConversationTurn(state.groupConversationLog, {
+            sender: 'dost',
+            authorName: `${state.brandName} Movie-Dost`,
+            text: result.reply,
+          });
+        }
+        state.editorialMemory = recordGroupMemberInteraction(state.editorialMemory, {
+          authorName,
+          message,
+        });
         if (result.downloadButtons && result.downloadButtons.length > 0) {
           for (const btn of result.downloadButtons) {
             state.memory7d = recordMemory7d(state.memory7d, {
               kind: 'movie_rec',
               topic: btn.title,
+              channelScope: 'group',
             });
           }
         }
@@ -1628,7 +1730,7 @@ async function startServer() {
           state.missingRequests = recordMissingMovieRequest(
             state.missingRequests,
             result.missingTitle,
-            String(body.authorName || 'Aarav')
+            authorName
           );
         }
         saveWorkspace(state);

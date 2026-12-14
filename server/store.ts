@@ -3,9 +3,13 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import type { DraftItem, WorkspaceState } from '../src/types.ts';
 import {
+  createDefaultEditorialMemory,
   createDefaultGroupBridge,
+  normalizeEditorialMemory,
   normalizeGroupBridge,
+  pruneActiveEvents,
   pruneGroupChatter24h,
+  pruneGroupConversationLog,
   pruneMemory7d,
 } from './memoryBridge.ts';
 
@@ -74,6 +78,10 @@ function createInitialState(): WorkspaceState {
     },
     groupBridge: createDefaultGroupBridge('FlimfyBoxx'),
     memory7d: [],
+    groupConversationLog: [],
+    activeEvents: [],
+    editorialMemory: createDefaultEditorialMemory(),
+    bossStudioState: { posts: {}, pendingMediaByAdmin: {} },
     missingRequests: [],
     recentGroupChatter24h: [],
     brainLogs: [],
@@ -161,6 +169,44 @@ function normalizeWorkspaceState(raw: Partial<WorkspaceState>): { state: Workspa
     changed = true;
   }
 
+  const prunedGroupLog = pruneGroupConversationLog(parsed.groupConversationLog);
+  if (
+    !Array.isArray(parsed.groupConversationLog) ||
+    prunedGroupLog.length !== parsed.groupConversationLog.length
+  ) {
+    parsed.groupConversationLog = prunedGroupLog;
+    changed = true;
+  }
+
+  const prunedEvents = pruneActiveEvents(parsed.activeEvents);
+  if (!Array.isArray(parsed.activeEvents) || prunedEvents.length !== parsed.activeEvents.length) {
+    parsed.activeEvents = prunedEvents;
+    changed = true;
+  }
+
+  const normalizedEditorial = normalizeEditorialMemory(parsed.editorialMemory);
+  if (JSON.stringify(parsed.editorialMemory) !== JSON.stringify(normalizedEditorial)) {
+    parsed.editorialMemory = normalizedEditorial;
+    changed = true;
+  }
+
+  if (!parsed.bossStudioState || typeof parsed.bossStudioState !== 'object') {
+    parsed.bossStudioState = { posts: {}, pendingMediaByAdmin: {} };
+    changed = true;
+  } else {
+    if (!parsed.bossStudioState.posts || typeof parsed.bossStudioState.posts !== 'object') {
+      parsed.bossStudioState.posts = {};
+      changed = true;
+    }
+    if (
+      !parsed.bossStudioState.pendingMediaByAdmin ||
+      typeof parsed.bossStudioState.pendingMediaByAdmin !== 'object'
+    ) {
+      parsed.bossStudioState.pendingMediaByAdmin = {};
+      changed = true;
+    }
+  }
+
   if (!Array.isArray(parsed.missingRequests)) {
     parsed.missingRequests = [];
     changed = true;
@@ -243,6 +289,10 @@ function buildPgStatePayload(state: WorkspaceState): WorkspaceState {
     lastSignals: (state.lastSignals || []).slice(0, 35),
     queue: (state.queue || []).slice(0, 30),
     memory7d: pruneMemory7d(state.memory7d),
+    groupConversationLog: pruneGroupConversationLog(state.groupConversationLog),
+    activeEvents: pruneActiveEvents(state.activeEvents),
+    editorialMemory: normalizeEditorialMemory(state.editorialMemory),
+    bossStudioState: state.bossStudioState || { posts: {}, pendingMediaByAdmin: {} },
     missingRequests: (state.missingRequests || []).slice(0, 60),
     recentGroupChatter24h: pruneGroupChatter24h(state.recentGroupChatter24h),
     brainLogs: (state.brainLogs || []).slice(0, 30),

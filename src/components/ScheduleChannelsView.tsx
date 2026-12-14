@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Plus, X, Check, RefreshCw, ExternalLink, Send, Trash2 } from 'lucide-react';
-import type { IntegrationStatus, ScheduleSlot, WorkspaceState } from '../types';
+import { Plus, X, Check, RefreshCw, ExternalLink, Send, Trash2, Layers } from 'lucide-react';
+import type { IntegrationStatus, MatrixSimulationReport, ScheduleSlot, WorkspaceState } from '../types';
 import { apiFetch } from '../utils/apiFetch';
 
 interface ScheduleChannelsViewProps {
@@ -50,6 +50,8 @@ export function ScheduleChannelsView({
   );
   const [testingBridge, setTestingBridge] = useState(false);
   const [clearingMemory, setClearingMemory] = useState(false);
+  const [simulatingMatrix, setSimulatingMatrix] = useState(false);
+  const [matrixReport, setMatrixReport] = useState<MatrixSimulationReport | null>(null);
 
   const handleSaveIdentity = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -191,6 +193,23 @@ export function ScheduleChannelsView({
       setClearingMemory(false);
     }
   };
+
+  const handleRunMatrixSimulation = async () => {
+    setSimulatingMatrix(true);
+    try {
+      const res = await apiFetch('/api/memory/simulate-matrix', { method: 'POST' });
+      if (res.ok) {
+        const data = (await res.json()) as MatrixSimulationReport;
+        setMatrixReport(data);
+      }
+    } finally {
+      setSimulatingMatrix(false);
+    }
+  };
+
+  const activeEvents = state.activeEvents || [];
+  const persistedTurns = state.groupConversationLog || [];
+  const editorial = state.editorialMemory;
 
   return (
     <div className="space-y-8">
@@ -396,21 +415,27 @@ export function ScheduleChannelsView({
             </div>
           </div>
 
-          {/* 7-Day No-Repeat Memory */}
+          {/* 3-Layer Persistent Memory + Matrix Check */}
           <div className="rounded-xl border border-zinc-200 bg-white">
-            <div className="flex items-center justify-between gap-3 border-b border-zinc-200 px-6 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 px-6 py-4">
               <div>
                 <h3 className="text-base font-semibold text-zinc-950">
-                  7-Day No-Repeat Memory
+                  3-Layer Persistent Memory
                 </h3>
                 <p className="mt-0.5 text-xs text-zinc-500">
-                  Tracks published news, trailers &amp; Movie-Dost recommendations for 7 days so topics never repeat.
+                  Layer 1 Working Events · Layer 2 Stage-Aware 7d Memory · Layer 3 Boss &amp; Group Taste Learning.
                 </p>
               </div>
-              <div className="flex items-center gap-3 shrink-0">
-                <span className="font-mono text-xs font-semibold text-zinc-700 tabular-nums">
-                  {memoryEntries.length} active
-                </span>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={simulatingMatrix}
+                  onClick={handleRunMatrixSimulation}
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  {simulatingMatrix ? 'Simulating...' : 'Run Matrix Check'}
+                </button>
                 {memoryEntries.length > 0 && (
                   <button
                     type="button"
@@ -424,6 +449,84 @@ export function ScheduleChannelsView({
                 )}
               </div>
             </div>
+
+            <div className="grid grid-cols-3 divide-x divide-zinc-200 border-b border-zinc-200 bg-zinc-50/70 text-xs">
+              <div className="px-4 py-3">
+                <p className="font-mono text-[10px] uppercase text-zinc-500">L1 · Working</p>
+                <p className="mt-0.5 font-semibold text-zinc-950 tabular-nums">
+                  {activeEvents.length} events · {persistedTurns.length} chat turns
+                </p>
+              </div>
+              <div className="px-4 py-3">
+                <p className="font-mono text-[10px] uppercase text-zinc-500">L2 · 7d Episodic</p>
+                <p className="mt-0.5 font-semibold text-zinc-950 tabular-nums">
+                  {memoryEntries.length} active items
+                </p>
+              </div>
+              <div className="px-4 py-3">
+                <p className="font-mono text-[10px] uppercase text-zinc-500">L3 · Learned</p>
+                <p className="mt-0.5 font-semibold text-zinc-950 tabular-nums">
+                  {editorial?.learnedRules.length || 0} rules · tone: {editorial?.preferredTone || 'balanced'}
+                </p>
+              </div>
+            </div>
+
+            {editorial && (editorial.learnedRules.length > 0 || Object.keys(editorial.categoryWeights || {}).length > 0) && (
+              <div className="border-b border-zinc-200 px-6 py-3 text-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-mono text-[10px] uppercase text-zinc-500">
+                    Boss Feedback Learning ({editorial.feedbackStats.approvedCount} ok · {editorial.feedbackStats.skippedCount} skip · {editorial.feedbackStats.regenCount} rewrite)
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(editorial.categoryWeights || {})
+                      .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+                      .slice(0, 4)
+                      .map(([cat, weight]) => (
+                        <span
+                          key={cat}
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                            weight >= 0
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-rose-50 text-rose-700'
+                          }`}
+                        >
+                          {cat}: {weight >= 0 ? '+' : ''}{weight.toFixed(1)}
+                        </span>
+                      ))}
+                  </div>
+                </div>
+                {editorial.learnedRules.length > 0 && (
+                  <ul className="space-y-1 text-zinc-700">
+                    {editorial.learnedRules.slice(0, 4).map((rule, idx) => (
+                      <li key={idx}>• {rule}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {matrixReport && (
+              <div className="border-b border-zinc-200 bg-emerald-50/50 px-6 py-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-zinc-950">
+                    Matrix Simulation: {matrixReport.passedCount}/{matrixReport.totalScenarios} passed ({matrixReport.passRatePct}%)
+                  </span>
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    {matrixReport.dimensionsCovered.length} dimensions
+                  </span>
+                </div>
+                <div className="mt-2 grid grid-cols-1 gap-1 sm:grid-cols-2">
+                  {matrixReport.scenarios.map((sc) => (
+                    <div key={sc.id} className="truncate font-mono text-[11px] text-zinc-700">
+                      <span className={sc.passed ? 'text-emerald-700 font-semibold' : 'text-rose-600 font-semibold'}>
+                        {sc.passed ? 'PASS' : 'FAIL'}
+                      </span>{' '}
+                      {sc.id}: {sc.title}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {memoryEntries.length === 0 ? (
               <div className="px-6 py-6 text-xs text-zinc-500">
@@ -443,6 +546,7 @@ export function ScheduleChannelsView({
                           : entry.kind === 'trailer'
                             ? 'Trailer'
                             : 'Channel Post'}
+                        {entry.stage && entry.stage !== 'standard' ? ` · ${entry.stage}` : ''}
                       </span>
                       <p className="mt-0.5 truncate font-medium text-zinc-900">{entry.topic}</p>
                     </div>

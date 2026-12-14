@@ -8,11 +8,12 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "start": "node --experimental-strip-types server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:matrix": "tsx scripts/runMatrixSimulation.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",

@@ -163,7 +163,92 @@ export interface MemoryEntry {
   topic: string;
   tokens: string[];
   sourceUrl?: string;
+  stage?: HypeStage;
+  channelScope?: 'channel' | 'group';
+  dateIst?: string;
   recordedAt: string;
+}
+
+export interface GroupConversationTurn {
+  id: string;
+  sender: 'member' | 'dost';
+  authorName: string;
+  text: string;
+  recordedAt: string;
+}
+
+export interface ActiveEventEntry {
+  id: string;
+  topic: string;
+  tokens: string[];
+  stage: HypeStage;
+  sourceUrl?: string;
+  notes?: string;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface EditorialMemberProfile {
+  name: string;
+  interests: string[];
+  interactionCount: number;
+  lastSeenAt: string;
+}
+
+export type PreferredEditorialTone = 'balanced' | 'punchy_short' | 'witty_funny';
+
+export interface EditorialMemory {
+  approvedTopics: string[];
+  skippedTopics: string[];
+  rewrittenTopics: string[];
+  learnedRules: string[];
+  regularMembers: EditorialMemberProfile[];
+  categoryWeights?: Record<string, number>;
+  actionWeights?: Record<string, number>;
+  topicWeights?: Record<string, number>;
+  preferredTone?: PreferredEditorialTone;
+  feedbackStats: {
+    approvedCount: number;
+    skippedCount: number;
+    regenCount: number;
+    lastUpdatedAt: string | null;
+  };
+}
+
+export interface PersistedBossStudioState {
+  posts: Record<string, Record<string, unknown>>;
+  pendingMediaByAdmin: Record<
+    string,
+    {
+      mediaType: 'photo' | 'video' | 'animation' | 'document';
+      mediaFileId: string;
+      mediaFilename?: string;
+      visionSummary?: string;
+      visionTitle?: string;
+      receivedAtMs: number;
+    }
+  >;
+}
+
+export interface MatrixSimulationScenarioResult {
+  id: string;
+  dimension: string;
+  title: string;
+  passed: boolean;
+  expected: string;
+  actual: string;
+  details: string;
+}
+
+export interface MatrixSimulationReport {
+  generatedAt: string;
+  totalScenarios: number;
+  passedCount: number;
+  failedCount: number;
+  passRatePct: number;
+  dimensionsCovered: string[];
+  scenarios: MatrixSimulationScenarioResult[];
+  possibilitiesSummary: string[];
 }
 
 export interface WorkspaceState {
@@ -176,6 +261,10 @@ export interface WorkspaceState {
   dostConfig: DostConfig;
   groupBridge: GroupBridgeConfig;
   memory7d: MemoryEntry[];
+  groupConversationLog?: GroupConversationTurn[];
+  activeEvents?: ActiveEventEntry[];
+  editorialMemory?: EditorialMemory;
+  bossStudioState?: PersistedBossStudioState;
   missingRequests?: MissingMovieRequest[];
   recentGroupChatter24h?: GroupChatterEntry[];
   brainLogs?: BrainDecisionLog[];

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  analyzeImageWithFreeVision,
   callFreeTierJsonLlm,
   humanizePollOptions,
   humanizePollQuestion,
@@ -16,12 +17,15 @@ import {
   type RichDbMovie,
 } from './dostGrounding.ts';
 import {
+  buildMemoryContextBrief,
   getTodayIstDate,
   getTopMissingMovies,
   isTopicInMemory7d,
   maybeSendGroupBridgeTeaser,
   pruneGroupChatter24h,
+  rankSignalsByPreference,
   recordMemory7d,
+  upsertActiveEvent,
 } from './memoryBridge.ts';
 import { resolveVisualBackdropForTopic, runLiveScout } from './scout.ts';
 import { loadDraftPosterPng, loadWorkspace, saveWorkspace } from './store.ts';
@@ -42,6 +46,45 @@ const VALID_ACTIONS = new Set<BrainActionType>([
 ]);
 
 let brainCycleRunning = false;
+const visionUrlCache = new Map<string, string>();
+
+async function enrichSignalsWithFreeVision(signals: ScoutSignal[]): Promise<void> {
+  // Analyze up to 2 top fresh signals with backdropUrl (YouTube thumbnails / t.me/s/ posters) per cycle
+  const candidates = signals
+    .filter((s) => Boolean(s.backdropUrl) && (s.category === 'competitor' || s.category === 'trailer' || s.isHypeEvent))
+    .slice(0, 2);
+
+  await Promise.allSettled(
+    candidates.map(async (sig) => {
+      const url = sig.backdropUrl;
+      if (!url) return;
+      let note = visionUrlCache.get(url);
+      if (note === undefined) {
+        const res = await analyzeImageWithFreeVision({
+          imageUrl: url,
+          promptHint: sig.title,
+        });
+        if (!res) {
+          visionUrlCache.set(url, '');
+          return;
+        }
+        note = [
+          res.detectedTitle ? `Poster Title: ${res.detectedTitle}` : '',
+          res.extractedText ? `Text on image: ${res.extractedText}` : '',
+          res.releaseOrEventHint ? `Date/Event: ${res.releaseOrEventHint}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')
+          .slice(0, 180);
+        if (visionUrlCache.size > 40) visionUrlCache.clear();
+        visionUrlCache.set(url, note);
+      }
+      if (note && !sig.summary.includes('[Vision:')) {
+        sig.summary = `${sig.summary} [Vision: ${note}]`.slice(0, 340);
+      }
+    })
+  );
+}
 
 export function isBrainCycleRunning(): boolean {
   return brainCycleRunning;
@@ -385,21 +428,52 @@ export async function runExecutiveBrainCycle(params: {
       const rawSignals = await runLiveScout(state.competitorHandles);
       allSignals = rawSignals.map((s) => ({
         ...s,
-        recentlyCovered: isTopicInMemory7d(state.memory7d, { topic: s.title, sourceUrl: s.url }),
+        recentlyCovered: isTopicInMemory7d(state.memory7d, {
+          topic: s.title,
+          sourceUrl: s.url,
+          kind: s.category === 'trailer' ? 'trailer' : 'news',
+          stage: s.hypeStage,
+          channelScope: 'channel',
+        }),
       }));
       state.lastSignals = allSignals;
       state.lastScoutedAt = new Date().toISOString();
     }
 
-    const freshSignals: ScoutSignal[] = allSignals
+    const unrankedFreshSignals: ScoutSignal[] = allSignals
       .filter(
         (s) =>
           s.isVerifiedLive &&
           s.url.startsWith('https://') &&
           !s.recentlyCovered &&
-          !isTopicInMemory7d(state.memory7d, { topic: s.title, sourceUrl: s.url })
-      )
-      .slice(0, 12);
+          !isTopicInMemory7d(state.memory7d, {
+            topic: s.title,
+            sourceUrl: s.url,
+            kind: s.category === 'trailer' ? 'trailer' : 'news',
+            stage: s.hypeStage,
+            channelScope: 'channel',
+          })
+      );
+
+    // Rank fresh signals using Boss Learned Preference Weights (Layer 3)
+    const rankedFresh = rankSignalsByPreference(unrankedFreshSignals, state.editorialMemory).slice(0, 12);
+    const freshSignals: ScoutSignal[] = rankedFresh.map((r) => r.signal);
+    const signalScoreMap = new Map<string, number>(
+      rankedFresh.map((r) => [r.signal.id, r.preferenceScore])
+    );
+
+    // Enrich top competitor/trailer signals by actually reading their thumbnails/posters via Free Vision
+    await enrichSignalsWithFreeVision(freshSignals);
+
+    // Track active pre_hype / post_release / festival events in Layer 1 Working Memory
+    for (const sig of freshSignals.filter((s) => s.hypeStage !== 'standard').slice(0, 5)) {
+      state.activeEvents = upsertActiveEvent(state.activeEvents, {
+        topic: sig.title,
+        stage: sig.hypeStage,
+        sourceUrl: sig.url,
+        notes: sig.source,
+      });
+    }
 
     const festivalSignal = allSignals.find((s) => s.category === 'festival');
     const festivalOrWeekend = festivalSignal
@@ -420,16 +494,18 @@ export async function runExecutiveBrainCycle(params: {
     state.recentGroupChatter24h = groupChatter;
     const topMissing = getTopMissingMovies(state.missingRequests, 6);
 
-    // d) Persistent 7-day Memory & Recent Brain Decisions
+    // d) Persistent 3-Layer Memory Context (Working Events + 7d Episodic + Long-Term Editorial Taste)
     const recentMemory = state.memory7d.slice(0, 15);
     const recentDecisions = (state.brainLogs || []).slice(0, 8);
     const bridgeRemaining = Math.max(0, state.groupBridge.maxPerDay - state.groupBridge.sentTodayCount);
+    const memoryBrief = buildMemoryContextBrief(state);
 
     // ==================== 2. THINK & DECIDE ====================
     const observationBrief = [
       `CURRENT IST CLOCK: ${ist.istClockLabel} (${ist.dayPart}) | Vibe: ${festivalOrWeekend}`,
       `CHANNEL: ${state.channelHandle} | MODE: ${state.mode === 'autopilot' ? 'Full Autopilot' : '1-Tap Boss Approval'}`,
       `GROUP -> CHANNEL BRIDGE BUDGET TODAY: ${state.groupBridge.enabled ? `${bridgeRemaining} left (${state.groupBridge.sentTodayCount}/${state.groupBridge.maxPerDay} used)` : 'PAUSED'}`,
+      memoryBrief ? `\n${memoryBrief}` : '',
       '',
       `A) RECENT 24H GROUP CHATTER (${groupChatter.length} msgs):`,
       groupChatter.length > 0
@@ -452,14 +528,15 @@ export async function runExecutiveBrainCycle(params: {
             .join('\n')
         : '- (DB movies unavailable right now — do NOT pick SPOTLIGHT_DB_MOVIE)',
       '',
-      `D) FRESH LIVE SCOUT SIGNALS (not in 7-day memory):`,
+      `D) FRESH LIVE SCOUT SIGNALS (ranked by Boss Taste & Hype, not in 7-day memory):`,
       freshSignals.length > 0
         ? freshSignals
             .slice(0, 10)
-            .map(
-              (s) =>
-                `- [signalId=${s.id}] [${s.category}${s.isHypeEvent ? ' HYPE' : ''}] ${s.title} (${s.source})${s.summary ? ` — ${s.summary.slice(0, 150)}` : ''}`
-            )
+            .map((s) => {
+              const score = signalScoreMap.get(s.id) ?? 0;
+              const scoreTag = score >= 1.5 ? ` | taste:+${score}` : score <= -1.5 ? ` | taste:${score} (low-priority)` : '';
+              return `- [signalId=${s.id}] [${s.category}${s.isHypeEvent ? ' HYPE' : ''}${scoreTag}] ${s.title} (${s.source})${s.summary ? ` — ${s.summary.slice(0, 150)}` : ''}`;
+            })
             .join('\n')
         : '- (No fresh breaking signals right now)',
       '',
@@ -774,7 +851,17 @@ export async function runExecutiveBrainCycle(params: {
                   : 'news',
             topic: draft.sourceTitle || draft.headline,
             sourceUrl: draft.sourceUrl,
+            stage: draft.hypeStage,
+            channelScope: 'channel',
           });
+          if (draft.hypeStage !== 'standard') {
+            state.activeEvents = upsertActiveEvent(state.activeEvents, {
+              topic: draft.sourceTitle || draft.headline,
+              stage: draft.hypeStage,
+              sourceUrl: draft.sourceUrl,
+              notes: 'Published by Executive Brain',
+            });
+          }
 
           executionOutcome = 'published_channel';
           outcomeDetail = `${chLine} | ${grpLine}`;

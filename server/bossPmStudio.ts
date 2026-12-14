@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { generateCreativeDraft } from './ai.ts';
+import {
+  analyzeImageWithFreeVision,
+  generateCreativeDraft,
+} from './ai.ts';
 import {
   buildOfficialFlimfyBoxButtons,
   cleanOneLineHinglishHook,
@@ -9,7 +12,12 @@ import {
   formatCinemaMinimalHtml,
 } from './cinemaMinimal.ts';
 import { lookupRichMovieInFlimfyBoxDb, type RichDbMovie } from './dostGrounding.ts';
-import { maybeSendGroupBridgeTeaser, recordMemory7d } from './memoryBridge.ts';
+import {
+  buildPreferenceGuidanceForDraft,
+  maybeSendGroupBridgeTeaser,
+  recordBossFeedback,
+  recordMemory7d,
+} from './memoryBridge.ts';
 import { loadWorkspace, saveWorkspace } from './store.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), '.flimfybox-data');
@@ -40,6 +48,8 @@ interface PendingMediaEntry {
   mediaType: 'photo' | 'video' | 'animation' | 'document';
   mediaFileId: string;
   mediaFilename?: string;
+  visionSummary?: string;
+  visionTitle?: string;
   receivedAtMs: number;
 }
 
@@ -49,6 +59,24 @@ interface BossPmStudioStore {
 }
 
 function loadStudioStore(): BossPmStudioStore {
+  // Prefer restart-safe WorkspaceState (synced to PostgreSQL ai_media_team_state)
+  try {
+    const ws = loadWorkspace();
+    const pgStudio = ws.bossStudioState;
+    if (
+      pgStudio &&
+      (Object.keys(pgStudio.posts || {}).length > 0 ||
+        Object.keys(pgStudio.pendingMediaByAdmin || {}).length > 0)
+    ) {
+      return {
+        posts: (pgStudio.posts || {}) as unknown as Record<string, BossPmStudioPost>,
+        pendingMediaByAdmin: pgStudio.pendingMediaByAdmin || {},
+      };
+    }
+  } catch {
+    // Fall back to local file below
+  }
+
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
@@ -70,9 +98,6 @@ function loadStudioStore(): BossPmStudioStore {
 }
 
 function saveStudioStore(store: BossPmStudioStore): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
   // Keep latest 50 posts
   const keys = Object.keys(store.posts);
   if (keys.length > 50) {
@@ -80,7 +105,27 @@ function saveStudioStore(store: BossPmStudioStore): void {
       delete store.posts[oldKey];
     }
   }
-  fs.writeFileSync(STUDIO_FILE, JSON.stringify(store, null, 2), 'utf-8');
+
+  // Persist into WorkspaceState (PostgreSQL restart-safe) + local JSON mirror
+  try {
+    const ws = loadWorkspace();
+    ws.bossStudioState = {
+      posts: store.posts as unknown as Record<string, Record<string, unknown>>,
+      pendingMediaByAdmin: store.pendingMediaByAdmin,
+    };
+    saveWorkspace(ws);
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(STUDIO_FILE, JSON.stringify(store, null, 2), 'utf-8');
+  } catch {
+    // Non-fatal on ephemeral / read-only disks
+  }
 }
 
 async function tgApi(
@@ -99,6 +144,33 @@ async function tgApi(
     return JSON.parse(text) as { ok: boolean; result?: Record<string, unknown>; description?: string };
   } catch {
     return { ok: false, description: text };
+  }
+}
+
+export async function fetchTelegramPhotoBase64(
+  token: string,
+  fileId: string
+): Promise<{ base64: string; mimeType: string } | null> {
+  try {
+    const fileInfo = await tgApi(token, 'getFile', { file_id: fileId });
+    const filePath = String(fileInfo.result?.file_path || '').trim();
+    if (!fileInfo.ok || !filePath || filePath.includes('..')) return null;
+
+    const dlUrl = `https://api.telegram.org/file/bot${token}/${filePath}`;
+    const res = await fetch(dlUrl, { signal: AbortSignal.timeout(12000) });
+    if (!res.ok) return null;
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength < 128 || arr.byteLength > 4 * 1024 * 1024) return null;
+
+    const lower = filePath.toLowerCase();
+    const mimeType = lower.endsWith('.png')
+      ? 'image/png'
+      : lower.endsWith('.webp')
+        ? 'image/webp'
+        : 'image/jpeg';
+    return { base64: Buffer.from(arr).toString('base64'), mimeType };
+  } catch {
+    return null;
   }
 }
 
@@ -351,12 +423,20 @@ export async function handleBossPmTextMessage(params: {
     delete store.pendingMediaByAdmin[params.adminId];
     saveStudioStore(store);
     if (Date.now() - pending.receivedAtMs <= PENDING_MEDIA_TTL_MS && pending.mediaFileId) {
+      const effectiveTopic =
+        /^(auto|post|bana|banado|banao|caption|kar|ok|yes)$/i.test(promptText) && pending.visionTitle
+          ? pending.visionTitle
+          : promptText.slice(0, 80);
+      const visionContext = pending.visionSummary
+        ? ` Vision analysis of image: ${pending.visionSummary}.`
+        : '';
       const draft = await generateCreativeDraft({
-        topicTitle: promptText.slice(0, 80),
+        topicTitle: effectiveTopic,
         sourceLabel: `Boss ${pending.mediaType}`,
-        contextSummary: `Admin forwarded a ${pending.mediaType}${pending.mediaFilename ? ` (${pending.mediaFilename})` : ''} with context: ${promptText}. Never mention AI.`,
+        contextSummary: `Admin forwarded a ${pending.mediaType}${pending.mediaFilename ? ` (${pending.mediaFilename})` : ''} with instruction: ${promptText}.${visionContext} Never mention AI.`,
         hypeStage: 'standard',
-        bossDirection: `Write a natural, punchy 1-2 line Hinglish Telegram caption for this ${pending.mediaType} based strictly on the admin context. Never mention AI.`,
+        bossDirection: `Write a natural, punchy 1-2 line Hinglish Telegram caption for this ${pending.mediaType} based strictly on the admin context and visible poster details. Never mention AI.`,
+        preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
         brandName: state.brandName,
         channelHandle: state.channelHandle,
       });
@@ -564,30 +644,65 @@ export async function handleIncomingBossPmMessage(params: {
       return;
     }
 
-    // No caption -> hold file_id for 3 minutes waiting for follow-up context text
+    const isImageMedia =
+      mediaType === 'photo' ||
+      (mediaType === 'document' && /\.(png|jpe?g|webp)$/i.test(mediaFilename));
+
+    let visionResult: Awaited<ReturnType<typeof analyzeImageWithFreeVision>> = null;
+    if (isImageMedia) {
+      const img = await fetchTelegramPhotoBase64(token, mediaFileId);
+      if (img) {
+        visionResult = await analyzeImageWithFreeVision({
+          imageBase64: img.base64,
+          mimeType: img.mimeType,
+          promptHint: rawCaption || undefined,
+        });
+      }
+    }
+
+    const visionSummaryText = visionResult
+      ? [
+          visionResult.detectedTitle ? `Title: ${visionResult.detectedTitle}` : '',
+          visionResult.extractedText ? `Visible text: ${visionResult.extractedText}` : '',
+          visionResult.releaseOrEventHint ? `Event/Date: ${visionResult.releaseOrEventHint}` : '',
+          visionResult.summary,
+        ]
+          .filter(Boolean)
+          .join(' | ')
+      : '';
+
+    // No caption -> hold file_id + Vision insights for 3 minutes waiting for follow-up context text
     if (!rawCaption) {
       store.pendingMediaByAdmin[adminId] = {
         mediaType,
         mediaFileId,
         mediaFilename,
+        visionSummary: visionSummaryText || undefined,
+        visionTitle: visionResult?.detectedTitle || undefined,
         receivedAtMs: Date.now(),
       };
       saveStudioStore(store);
+
+      const seenLine = visionResult
+        ? `\n\n👀 Image dekh ke samjha (${visionResult.engineUsed}):\n• ${visionResult.detectedTitle || 'Poster/Screenshot'}\n• ${visionResult.extractedText || visionResult.summary}`
+        : '';
+
       await tgApi(token, 'sendMessage', {
         chat_id: chatId,
-        text: `🎬 ${mediaType.toUpperCase()} save kar liya Boss!\n3 min ke andar context likh ke bhej do (e.g. kis movie/scene ka hai), main mast Hinglish caption + buttons bana dunga.`,
+        text: `🎬 ${mediaType.toUpperCase()} save kar liya Boss!${seenLine}\n\n3 min ke andar context likh ke bhej do (ya sirf "auto" likh do agar dekh kar khud post banana hai).`,
       });
       return;
     }
 
-    // Media WITH caption -> generate Hinglish caption right away
+    // Media WITH caption -> combine Boss instruction + Free Vision reading
     const state = loadWorkspace();
     const draft = await generateCreativeDraft({
-      topicTitle: rawCaption.slice(0, 80),
+      topicTitle: (visionResult?.detectedTitle || rawCaption).slice(0, 80),
       sourceLabel: `Boss ${mediaType}`,
-      contextSummary: `Admin sent a ${mediaType}${mediaFilename ? ` (${mediaFilename})` : ''} with context: ${rawCaption}. Never mention AI.`,
+      contextSummary: `Admin sent a ${mediaType}${mediaFilename ? ` (${mediaFilename})` : ''} with instruction: ${rawCaption}.${visionSummaryText ? ` Vision reading of image: ${visionSummaryText}.` : ''} Never mention AI.`,
       hypeStage: 'standard',
-      bossDirection: `Write a natural, punchy 1-2 line Hinglish Telegram caption for this ${mediaType}. Never mention AI.`,
+      bossDirection: `Write a natural, punchy 1-2 line Hinglish Telegram caption for this ${mediaType} combining Boss instruction and visible poster/screenshot text. Never mention AI.`,
+      preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
       brandName: state.brandName,
       channelHandle: state.channelHandle,
     });
@@ -662,6 +777,17 @@ export async function handleBossPmStudioCallback(params: {
   if (action === 'cancel') {
     delete store.posts[postId];
     saveStudioStore(store);
+    try {
+      const state = loadWorkspace();
+      state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+        outcome: 'skipped',
+        topic: post.headline || post.bossPrompt.slice(0, 80),
+        category: post.kind,
+      });
+      saveWorkspace(state);
+    } catch {
+      // Non-fatal
+    }
     await tgApi(params.token, 'answerCallbackQuery', {
       callback_query_id: params.callbackQueryId,
       text: 'Cancelled.',
@@ -722,6 +848,13 @@ export async function handleBossPmStudioCallback(params: {
         state.memory7d = recordMemory7d(state.memory7d, {
           kind: post.kind === 'db_movie' ? 'movie_rec' : 'news',
           topic: post.headline || post.bossPrompt.slice(0, 80),
+          stage: 'standard',
+          channelScope: 'channel',
+        });
+        state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+          outcome: 'approved',
+          topic: post.headline || post.bossPrompt.slice(0, 80),
+          category: post.kind,
         });
         saveWorkspace(state);
       } catch {
@@ -783,6 +916,13 @@ export async function handleBossPmStudioCallback(params: {
         state.memory7d = recordMemory7d(state.memory7d, {
           kind: post.kind === 'db_movie' ? 'movie_rec' : 'news',
           topic: post.headline || post.bossPrompt.slice(0, 80),
+          stage: 'standard',
+          channelScope: 'channel',
+        });
+        state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+          outcome: 'approved',
+          topic: post.headline || post.bossPrompt.slice(0, 80),
+          category: post.kind,
         });
         const br = await maybeSendGroupBridgeTeaser({
           state,
@@ -810,6 +950,12 @@ export async function handleBossPmStudioCallback(params: {
     });
 
     const state = loadWorkspace();
+    state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+      outcome: 'regenerated',
+      topic: post.headline || post.bossPrompt.slice(0, 80),
+      category: post.kind,
+    });
+    saveWorkspace(state);
     const fresh = await generateCreativeDraft({
       topicTitle: post.headline || post.bossPrompt.slice(0, 80),
       sourceLabel: post.kind === 'db_movie' ? 'FlimfyBox DB' : 'Boss Media',
@@ -819,6 +965,7 @@ export async function handleBossPmStudioCallback(params: {
         post.kind === 'db_movie'
           ? 'Write a DIFFERENT punchy human 1-line Hinglish movie hook (max 12-16 words, ZERO em-dashes, ZERO markdown, ZERO URLs). Never mention AI.'
           : 'Rewrite much punchier & funnier in 1-2 ultra-short simple Hinglish lines (max 20 words, max 1 emoji). Never mention AI.',
+      preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
       brandName: state.brandName,
       channelHandle: state.channelHandle,
     });

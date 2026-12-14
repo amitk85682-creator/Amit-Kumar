@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
 import {
+  analyzeImageWithFreeVision,
+  checkSpamMessage,
   generateCreativeDraft,
   generateMovieDostReply,
 } from './ai.ts';
 import {
+  fetchTelegramPhotoBase64,
   handleBossPmStudioCallback,
   handleIncomingBossPmMessage,
   type TelegramMessagePayload,
@@ -17,13 +20,20 @@ import {
 } from './cinemaMinimal.ts';
 import { lookupRichMovieInFlimfyBoxDb } from './dostGrounding.ts';
 import {
+  buildPreferenceGuidanceForDraft,
   getRecentMovieRecs7d,
   getTodayIstDate,
   getTopMissingMovies,
   isTopicInMemory7d,
+  normalizeEditorialMemory,
+  rankSignalsByPreference,
+  recordBossFeedback,
   recordGroupChatter24h,
+  recordGroupConversationTurn,
+  recordGroupMemberInteraction,
   recordMemory7d,
   recordMissingMovieRequest,
+  upsertActiveEvent,
 } from './memoryBridge.ts';
 import { runExecutiveBrainCycle } from './executiveBrain.ts';
 import { runFullRealMonitorReport } from './monitor.ts';
@@ -79,7 +89,6 @@ let pollerStarted = false;
 let schedulerStarted = false;
 let autonomousBusy = false;
 
-const groupHistory: Array<{ authorName: string; text: string; sender: string }> = [];
 const draftBackdropCache = new Map<string, string>();
 
 export function getAutonomousBotStatus(): AutonomousRuntimeStatus {
@@ -493,7 +502,17 @@ async function publishDraftAutonomousToChannel(params: {
           : 'news',
     topic: params.draft.sourceTitle || params.draft.headline,
     sourceUrl: params.draft.sourceUrl,
+    stage: params.draft.hypeStage,
+    channelScope: 'channel',
   });
+  if (params.draft.hypeStage !== 'standard') {
+    params.state.activeEvents = upsertActiveEvent(params.state.activeEvents, {
+      topic: params.draft.sourceTitle || params.draft.headline,
+      stage: params.draft.hypeStage,
+      sourceUrl: params.draft.sourceUrl,
+      notes: 'Published to Channel/Group',
+    });
+  }
 
   return {
     delivered: true,
@@ -534,7 +553,13 @@ export async function runAutonomousScoutAndDispatch(params: {
     const rawSignals = await runLiveScout(state.competitorHandles);
     const signals = rawSignals.map((s) => ({
       ...s,
-      recentlyCovered: isTopicInMemory7d(state.memory7d, { topic: s.title, sourceUrl: s.url }),
+      recentlyCovered: isTopicInMemory7d(state.memory7d, {
+        topic: s.title,
+        sourceUrl: s.url,
+        kind: s.category === 'trailer' ? 'trailer' : 'news',
+        stage: s.hypeStage,
+        channelScope: 'channel',
+      }),
     }));
     state.lastSignals = signals;
     state.lastScoutedAt = new Date().toISOString();
@@ -545,15 +570,21 @@ export async function runAutonomousScoutAndDispatch(params: {
         s.isVerifiedLive &&
         s.url.startsWith('https://') &&
         !s.recentlyCovered &&
-        !isTopicInMemory7d(state.memory7d, { topic: s.title, sourceUrl: s.url })
+        !isTopicInMemory7d(state.memory7d, {
+          topic: s.title,
+          sourceUrl: s.url,
+          kind: s.category === 'trailer' ? 'trailer' : 'news',
+          stage: s.hypeStage,
+          channelScope: 'channel',
+        })
     );
 
-    // Prefer hype events / festivals / trailers / TMDB with backdrops first
+    // Rank fresh signals by Boss Preference Memory, keeping hype/backdrop priority
+    const ranked = rankSignalsByPreference(freshSignals, state.editorialMemory).map((r) => r.signal);
     const picked: ScoutSignal | undefined =
-      freshSignals.find((s) => s.isHypeEvent && s.backdropUrl) ||
-      freshSignals.find((s) => s.isHypeEvent) ||
-      freshSignals.find((s) => Boolean(s.backdropUrl)) ||
-      freshSignals[0];
+      ranked.find((s) => s.isHypeEvent && s.backdropUrl) ||
+      ranked.find((s) => s.isHypeEvent) ||
+      ranked[0];
 
     if (!picked) {
       saveWorkspace(state);
@@ -571,6 +602,7 @@ export async function runAutonomousScoutAndDispatch(params: {
       sourceLabel: picked.source,
       contextSummary: `${picked.summary} (Verified Source: ${picked.url})`,
       hypeStage: picked.hypeStage,
+      preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
       brandName: state.brandName,
       channelHandle: state.channelHandle,
     });
@@ -776,6 +808,37 @@ export async function handleAdminPmCommand(params: {
     return { handled: true, command: '/missing', replyText };
   }
 
+  if (cmd === '/taste') {
+    const state = loadWorkspace();
+    const ed = normalizeEditorialMemory(state.editorialMemory);
+    const topCats = Object.entries(ed.categoryWeights || {})
+      .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+      .slice(0, 6)
+      .map(([k, v]) => `${k}: ${v >= 0 ? '+' : ''}${v.toFixed(1)}`);
+    const topActions = Object.entries(ed.actionWeights || {})
+      .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+      .slice(0, 4)
+      .map(([k, v]) => `${k}: ${v >= 0 ? '+' : ''}${v.toFixed(1)}`);
+    const regulars = ed.regularMembers
+      .slice(0, 5)
+      .map((m) => `${m.name}${m.interests.length > 0 ? ` (${m.interests.slice(0, 3).join('/')})` : ''}`);
+
+    const replyText = [
+      `🧠 ${state.brandName} Learned Preference Memory`,
+      `• Feedback: ✅ ${ed.feedbackStats.approvedCount} approved | ❌ ${ed.feedbackStats.skippedCount} skipped | 🔄 ${ed.feedbackStats.regenCount} rewrites`,
+      `• Preferred Tone: ${ed.preferredTone || 'balanced'}`,
+      `• Category Weights: ${topCats.length > 0 ? topCats.join(', ') : 'Neutral (0 bias yet)'}`,
+      `• Action Weights: ${topActions.length > 0 ? topActions.join(', ') : 'Neutral'}`,
+      `• Group Regulars: ${regulars.length > 0 ? regulars.join(', ') : 'Listening...'}`,
+      ed.learnedRules.length > 0
+        ? `\n📌 Learned Rules:\n${ed.learnedRules.map((r) => `• ${r}`).join('\n')}`
+        : '\n📌 Learned Rules: Approve/Skip 2+ posts to start shaping taste.',
+    ].join('\n');
+
+    await tgJson(params.token, 'sendMessage', { chat_id: params.adminId, text: replyText });
+    return { handled: true, command: '/taste', replyText };
+  }
+
   if (cmd === '/report' || cmd === '/status') {
     const state = loadWorkspace();
     const report = await runFullRealMonitorReport(state, { sendToAdminPm: false });
@@ -822,42 +885,18 @@ async function handleIncomingGroupMessage(params: {
     return;
   }
 
-  const text = (msg.text || msg.caption || '').trim();
-  if (!text || text.startsWith('/')) return;
+  const hasPhoto = Boolean(msg.photo && msg.photo.length > 0);
+  const rawText = (msg.text || msg.caption || '').trim();
+  if (!rawText && !hasPhoto) return;
+  if (rawText.startsWith('/')) return;
 
   const state = loadWorkspace();
   if (!state.dostConfig.enabled && !state.dostConfig.spamFilterEnabled) return;
 
   const authorName = msg.from?.first_name || msg.from?.username || 'Dost';
-  const botUsernameLower = (runtimeStatus.botUsername || '').toLowerCase();
-  const isReplyToBot = Boolean(
-    msg.reply_to_message?.from &&
-      ((botSelfId && msg.reply_to_message.from.id === botSelfId) ||
-        (botUsernameLower && (msg.reply_to_message.from.username || '').toLowerCase() === botUsernameLower))
-  );
-  const mentionsBotUsername = Boolean(
-    botUsernameLower && text.toLowerCase().includes(`@${botUsernameLower}`)
-  );
-  const forceReply = isReplyToBot || mentionsBotUsername;
 
-  // Respect replyProbability for unprompted group banter (still always runs zero-cost spam filter!)
-  const probabilityPass = forceReply || Math.random() <= (state.dostConfig.replyProbability || 0.4);
-  if (!probabilityPass && !state.dostConfig.spamFilterEnabled) {
-    return;
-  }
-
-  const result = await generateMovieDostReply({
-    authorName: authorName.slice(0, 32),
-    message: text.slice(0, 600),
-    history: groupHistory.slice(-6),
-    config: state.dostConfig,
-    signals: state.lastSignals,
-    recentMovieRecs7d: getRecentMovieRecs7d(state.memory7d),
-    brandName: state.brandName,
-    forceReply,
-  });
-
-  if (result.action === 'spam_deleted') {
+  // 1. Zero-cost local spam check ALWAYS runs first (before any probability skip, Vision, or LLM call)
+  if (rawText && state.dostConfig.spamFilterEnabled && checkSpamMessage(rawText).isSpam) {
     if (msg.message_id) {
       await tgJson(params.token, 'deleteMessage', {
         chat_id: msg.chat.id,
@@ -870,14 +909,103 @@ async function handleIncomingGroupMessage(params: {
     return;
   }
 
-  // Record non-spam human message into rolling context AND 24h Brain observation log
-  groupHistory.push({ authorName, text: text.slice(0, 220), sender: 'member' });
-  if (groupHistory.length > 10) groupHistory.shift();
+  const botUsernameLower = (runtimeStatus.botUsername || '').toLowerCase();
+  const isReplyToBot = Boolean(
+    msg.reply_to_message?.from &&
+      ((botSelfId && msg.reply_to_message.from.id === botSelfId) ||
+        (botUsernameLower && (msg.reply_to_message.from.username || '').toLowerCase() === botUsernameLower))
+  );
+  const mentionsBotUsername = Boolean(
+    botUsernameLower && rawText.toLowerCase().includes(`@${botUsernameLower}`)
+  );
+  const forceReply = isReplyToBot || mentionsBotUsername;
+
+  // Respect replyProbability BEFORE invoking Vision or LLM so skipped messages truly save quota
+  const probabilityPass = forceReply || Math.random() <= (state.dostConfig.replyProbability || 0.4);
+  if (!state.dostConfig.enabled || (!probabilityPass && !forceReply)) {
+    if (rawText) {
+      state.recentGroupChatter24h = recordGroupChatter24h(state.recentGroupChatter24h, rawText, authorName);
+      state.groupConversationLog = recordGroupConversationTurn(state.groupConversationLog, {
+        sender: 'member',
+        authorName,
+        text: rawText,
+      });
+      state.editorialMemory = recordGroupMemberInteraction(state.editorialMemory, {
+        authorName,
+        message: rawText,
+      });
+    }
+    state.aiCallsSavedCount += 1;
+    saveWorkspace(state);
+    return;
+  }
+
+  // If member sent a movie poster/screenshot photo, inspect it with Free Vision
+  let text = rawText;
+  if (hasPhoto && msg.photo) {
+    const fileId = msg.photo[msg.photo.length - 1]?.file_id;
+    if (fileId) {
+      const img = await fetchTelegramPhotoBase64(params.token, fileId);
+      if (img) {
+        const vision = await analyzeImageWithFreeVision({
+          imageBase64: img.base64,
+          mimeType: img.mimeType,
+          promptHint: rawText || 'Identify movie/poster in group chat',
+        });
+        if (vision) {
+          const visionInfo = [
+            vision.detectedTitle ? `Movie/Poster: ${vision.detectedTitle}` : '',
+            vision.extractedText ? `Text: ${vision.extractedText}` : '',
+            vision.summary,
+          ]
+            .filter(Boolean)
+            .join(' | ');
+          text = rawText
+            ? `${rawText} [Screenshot shows: ${visionInfo}]`
+            : `bhai is movie poster/screenshot pe kya likha hai aur ye movie FlimfyBox pe hai kya? [${visionInfo}]`;
+        }
+      }
+    }
+  }
+  if (!text) return;
+
+  // Record non-spam human message into Layer 1 persisted conversation log + Layer 3 member profile
   state.recentGroupChatter24h = recordGroupChatter24h(state.recentGroupChatter24h, text, authorName);
+  state.groupConversationLog = recordGroupConversationTurn(state.groupConversationLog, {
+    sender: 'member',
+    authorName,
+    text,
+  });
+  state.editorialMemory = recordGroupMemberInteraction(state.editorialMemory, {
+    authorName,
+    message: text,
+  });
   saveWorkspace(state);
 
-  if (!state.dostConfig.enabled) return;
-  if (!probabilityPass && !forceReply) {
+  const memberProfile = state.editorialMemory?.regularMembers.find(
+    (m) => m.name.toLowerCase() === authorName.toLowerCase()
+  );
+
+  const result = await generateMovieDostReply({
+    authorName: authorName.slice(0, 32),
+    message: text.slice(0, 600),
+    history: (state.groupConversationLog || []).slice(-6),
+    config: state.dostConfig,
+    signals: state.lastSignals,
+    recentMovieRecs7d: getRecentMovieRecs7d(state.memory7d),
+    memberProfile,
+    brandName: state.brandName,
+    forceReply: forceReply || hasPhoto,
+  });
+
+  if (result.action === 'spam_deleted') {
+    if (msg.message_id) {
+      await tgJson(params.token, 'deleteMessage', {
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+      });
+    }
+    state.spamBlockedCount += 1;
     state.aiCallsSavedCount += 1;
     saveWorkspace(state);
     return;
@@ -908,30 +1036,30 @@ async function handleIncomingGroupMessage(params: {
       ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
 
-    groupHistory.push({ authorName: `${state.brandName} Movie-Dost`, text: result.reply, sender: 'dost' });
-    if (groupHistory.length > 10) groupHistory.shift();
+    const latestState = loadWorkspace();
+    latestState.groupConversationLog = recordGroupConversationTurn(latestState.groupConversationLog, {
+      sender: 'dost',
+      authorName: `${latestState.brandName} Movie-Dost`,
+      text: result.reply,
+    });
 
-    let stateDirty = false;
     if (result.downloadButtons && result.downloadButtons.length > 0) {
       for (const btn of result.downloadButtons) {
-        state.memory7d = recordMemory7d(state.memory7d, {
+        latestState.memory7d = recordMemory7d(latestState.memory7d, {
           kind: 'movie_rec',
           topic: btn.title,
+          channelScope: 'group',
         });
       }
-      stateDirty = true;
     }
     if (result.missingTitle) {
-      state.missingRequests = recordMissingMovieRequest(
-        state.missingRequests,
+      latestState.missingRequests = recordMissingMovieRequest(
+        latestState.missingRequests,
         result.missingTitle,
         authorName
       );
-      stateDirty = true;
     }
-    if (stateDirty) {
-      saveWorkspace(state);
-    }
+    saveWorkspace(latestState);
   }
 }
 
@@ -976,6 +1104,12 @@ async function handleQueueApprovalCallback(params: {
   if (action === 'skip') {
     item.status = 'skipped';
     state.queue[idx] = item;
+    state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+      outcome: 'skipped',
+      topic: item.sourceTitle || item.headline,
+      category: item.sourceCategory,
+      brainAction: item.brainAction,
+    });
     saveWorkspace(state);
     await tgJson(params.token, 'answerCallbackQuery', { callback_query_id: params.cqId, text: 'Draft skipped.' });
     await editPreviewNotice('❌ Skipped. Agle live trend pe nazar hai, Boss.');
@@ -997,12 +1131,25 @@ async function handleQueueApprovalCallback(params: {
       return;
     }
     state.queue[idx] = item;
+    state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+      outcome: 'approved',
+      topic: item.sourceTitle || item.headline,
+      category: item.sourceCategory,
+      brainAction: item.brainAction,
+    });
     saveWorkspace(state);
     await editPreviewNotice(`✅ Publish Result:\n${pub.dualReport}`);
     return;
   }
 
   if (action === 'regen') {
+    state.editorialMemory = recordBossFeedback(state.editorialMemory, {
+      outcome: 'regenerated',
+      topic: item.sourceTitle || item.headline,
+      category: item.sourceCategory,
+      brainAction: item.brainAction,
+    });
+    saveWorkspace(state);
     await tgJson(params.token, 'answerCallbackQuery', {
       callback_query_id: params.cqId,
       text: 'Regenerating fresher Hinglish draft...',

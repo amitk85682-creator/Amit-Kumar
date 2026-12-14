@@ -1,13 +1,20 @@
 import crypto from 'node:crypto';
 import type {
+  ActiveEventEntry,
+  EditorialMemory,
   GroupBridgeConfig,
   GroupChatterEntry,
+  GroupConversationTurn,
+  HypeStage,
   MemoryEntry,
   MissingMovieRequest,
+  PreferredEditorialTone,
+  ScoutSignal,
   WorkspaceState,
 } from '../src/types.ts';
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const TWO_DAYS_MS = 48 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const BRIDGE_COOLDOWN_MS = 3 * 60 * 60 * 1000; // Min 3h gap between two group teasers so it never feels spammy
 const SAFE_HANDLE_RE = /^[A-Za-z0-9_]{4,32}$/;
@@ -54,17 +61,51 @@ export function pruneMemory7d(entries: MemoryEntry[] | undefined): MemoryEntry[]
 
 export function isTopicInMemory7d(
   entries: MemoryEntry[] | undefined,
-  candidate: { topic: string; sourceUrl?: string; kind?: MemoryEntry['kind'] }
+  candidate: {
+    topic: string;
+    sourceUrl?: string;
+    kind?: MemoryEntry['kind'];
+    stage?: HypeStage;
+    channelScope?: 'channel' | 'group';
+    dateIst?: string;
+  }
 ): boolean {
   const active = pruneMemory7d(entries);
   const normUrl = candidate.sourceUrl?.trim().toLowerCase();
   const candTokens = extractMemoryTokens(candidate.topic);
   const normTopic = candidate.topic.trim().toLowerCase();
+  const candScope =
+    candidate.channelScope || (candidate.kind === 'movie_rec' ? 'group' : 'channel');
+  const todayIst = candidate.dateIst || getTodayIstDate();
 
   for (const entry of active) {
+    // Exact URL dedupe always applies so the exact same video/article never repeats
     if (normUrl && entry.sourceUrl && entry.sourceUrl.trim().toLowerCase() === normUrl) {
       return true;
     }
+
+    const entryScope = entry.channelScope || (entry.kind === 'movie_rec' ? 'group' : 'channel');
+
+    // Scope isolation: group Movie-Dost recs must NEVER block channel breaking news/trailers
+    if (candScope === 'channel' && entryScope === 'group' && candidate.kind !== 'movie_rec') {
+      continue;
+    }
+    if (candidate.kind === 'movie_rec' && entry.kind !== 'movie_rec' && entry.kind !== 'channel_post') {
+      continue;
+    }
+
+    // Event stage progression: pre_hype earlier MUST allow post_release when the trailer/drop actually arrives
+    if (candidate.stage === 'post_release' && entry.stage === 'pre_hype') {
+      continue;
+    }
+
+    // Festival posts are scoped to their specific IST day so they never double-post same day
+    if (candidate.stage === 'festival' && entry.stage === 'festival') {
+      if (entry.dateIst && entry.dateIst !== todayIst) {
+        continue;
+      }
+    }
+
     if (entry.topic.trim().toLowerCase() === normTopic) {
       return true;
     }
@@ -82,14 +123,34 @@ export function isTopicInMemory7d(
 
 export function recordMemory7d(
   entries: MemoryEntry[] | undefined,
-  item: { kind: MemoryEntry['kind']; topic: string; sourceUrl?: string }
+  item: {
+    kind: MemoryEntry['kind'];
+    topic: string;
+    sourceUrl?: string;
+    stage?: HypeStage;
+    channelScope?: 'channel' | 'group';
+    dateIst?: string;
+  }
 ): MemoryEntry[] {
   const cleanTopic = String(item.topic || '').trim().slice(0, 140);
   const active = pruneMemory7d(entries);
   if (!cleanTopic) return active;
 
-  // Avoid duplicate entries for the exact same topic within the 7-day window
-  if (isTopicInMemory7d(active, { topic: cleanTopic, sourceUrl: item.sourceUrl, kind: item.kind })) {
+  const channelScope = item.channelScope || (item.kind === 'movie_rec' ? 'group' : 'channel');
+  const stage: HypeStage = item.stage || 'standard';
+  const dateIst = item.dateIst || getTodayIstDate();
+
+  // Avoid duplicate entries for the exact same topic/stage within the 7-day window
+  if (
+    isTopicInMemory7d(active, {
+      topic: cleanTopic,
+      sourceUrl: item.sourceUrl,
+      kind: item.kind,
+      stage,
+      channelScope,
+      dateIst,
+    })
+  ) {
     return active;
   }
 
@@ -99,6 +160,9 @@ export function recordMemory7d(
     topic: cleanTopic,
     tokens: extractMemoryTokens(cleanTopic),
     sourceUrl: item.sourceUrl?.trim() || undefined,
+    stage,
+    channelScope,
+    dateIst,
     recordedAt: new Date().toISOString(),
   };
   return [nextEntry, ...active].slice(0, 250);
@@ -197,6 +261,493 @@ export function recordGroupChatter24h(
     recordedAt: new Date().toISOString(),
   };
   return [entry, ...pruned].slice(0, 40);
+}
+
+export function pruneGroupConversationLog(
+  entries: GroupConversationTurn[] | undefined
+): GroupConversationTurn[] {
+  if (!Array.isArray(entries)) return [];
+  const cutoff = Date.now() - TWO_DAYS_MS;
+  return entries
+    .filter((e) => {
+      if (!e || !e.text || !e.recordedAt) return false;
+      const ts = new Date(e.recordedAt).getTime();
+      return !Number.isNaN(ts) && ts >= cutoff;
+    })
+    .slice(-30);
+}
+
+export function recordGroupConversationTurn(
+  existing: GroupConversationTurn[] | undefined,
+  turn: { sender: 'member' | 'dost'; authorName: string; text: string }
+): GroupConversationTurn[] {
+  const pruned = pruneGroupConversationLog(existing);
+  const cleanText = String(turn.text || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+  if (!cleanText) return pruned;
+
+  const entry: GroupConversationTurn = {
+    id: `turn_${crypto.randomBytes(4).toString('hex')}`,
+    sender: turn.sender,
+    authorName: String(turn.authorName || (turn.sender === 'dost' ? 'Movie-Dost' : 'Member')).slice(0, 36),
+    text: cleanText,
+    recordedAt: new Date().toISOString(),
+  };
+  return [...pruned, entry].slice(-30);
+}
+
+export function pruneActiveEvents(entries: ActiveEventEntry[] | undefined): ActiveEventEntry[] {
+  if (!Array.isArray(entries)) return [];
+  const now = Date.now();
+  return entries
+    .filter((e) => {
+      if (!e || !e.topic || !e.expiresAt) return false;
+      const exp = new Date(e.expiresAt).getTime();
+      return !Number.isNaN(exp) && exp > now;
+    })
+    .slice(0, 20);
+}
+
+export function upsertActiveEvent(
+  existing: ActiveEventEntry[] | undefined,
+  event: {
+    topic: string;
+    stage: HypeStage;
+    sourceUrl?: string;
+    notes?: string;
+    ttlHours?: number;
+  }
+): ActiveEventEntry[] {
+  const cleanTopic = String(event.topic || '').trim().slice(0, 140);
+  const active = pruneActiveEvents(existing);
+  if (!cleanTopic) return active;
+
+  const tokens = extractMemoryTokens(cleanTopic);
+  const nowIso = new Date().toISOString();
+  const ttlHours = event.ttlHours ?? (event.stage === 'festival' ? 24 : 72);
+  const expiresAt = new Date(Date.now() + ttlHours * 60 * 60 * 1000).toISOString();
+
+  const matchIdx = active.findIndex((entry) => {
+    if (entry.topic.trim().toLowerCase() === cleanTopic.toLowerCase()) return true;
+    if (tokens.length >= 2 && entry.tokens.length >= 2) {
+      const entrySet = new Set(entry.tokens);
+      const overlap = tokens.filter((t) => entrySet.has(t)).length;
+      const minLen = Math.min(tokens.length, entry.tokens.length);
+      return overlap >= 2 && overlap / minLen >= 0.6;
+    }
+    return false;
+  });
+
+  if (matchIdx >= 0) {
+    const updated = [...active];
+    const prev = updated[matchIdx];
+    updated[matchIdx] = {
+      ...prev,
+      topic: event.stage === 'post_release' ? cleanTopic : prev.topic,
+      tokens: tokens.length >= 2 ? tokens : prev.tokens,
+      stage: event.stage,
+      sourceUrl: event.sourceUrl?.trim() || prev.sourceUrl,
+      notes: event.notes?.trim().slice(0, 180) || prev.notes,
+      updatedAt: nowIso,
+      expiresAt,
+    };
+    return updated;
+  }
+
+  const next: ActiveEventEntry = {
+    id: `evt_${crypto.randomBytes(4).toString('hex')}`,
+    topic: cleanTopic,
+    tokens,
+    stage: event.stage,
+    sourceUrl: event.sourceUrl?.trim() || undefined,
+    notes: event.notes?.trim().slice(0, 180) || undefined,
+    updatedAt: nowIso,
+    expiresAt,
+  };
+  return [next, ...active].slice(0, 20);
+}
+
+export function createDefaultEditorialMemory(): EditorialMemory {
+  return {
+    approvedTopics: [],
+    skippedTopics: [],
+    rewrittenTopics: [],
+    learnedRules: [],
+    regularMembers: [],
+    categoryWeights: {},
+    actionWeights: {},
+    topicWeights: {},
+    preferredTone: 'balanced',
+    feedbackStats: {
+      approvedCount: 0,
+      skippedCount: 0,
+      regenCount: 0,
+      lastUpdatedAt: null,
+    },
+  };
+}
+
+function clampAffinity(val: number): number {
+  return Math.round(Math.max(-10, Math.min(10, val)) * 100) / 100;
+}
+
+function normalizeWeightMap(raw: unknown, maxKeys = 40): Record<string, number> {
+  if (!raw || typeof raw !== 'object') return {};
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .map(([k, v]) => [String(k).trim().toLowerCase(), clampAffinity(Number(v) || 0)] as const)
+    .filter(([k, v]) => Boolean(k) && Number.isFinite(v) && Math.abs(v) >= 0.05)
+    .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+    .slice(0, maxKeys);
+  return Object.fromEntries(entries);
+}
+
+export function normalizeEditorialMemory(raw: EditorialMemory | undefined): EditorialMemory {
+  const base = createDefaultEditorialMemory();
+  if (!raw || typeof raw !== 'object') return base;
+  const tone: PreferredEditorialTone =
+    raw.preferredTone === 'punchy_short' || raw.preferredTone === 'witty_funny'
+      ? raw.preferredTone
+      : 'balanced';
+  return {
+    approvedTopics: Array.isArray(raw.approvedTopics) ? raw.approvedTopics.slice(0, 20) : [],
+    skippedTopics: Array.isArray(raw.skippedTopics) ? raw.skippedTopics.slice(0, 20) : [],
+    rewrittenTopics: Array.isArray(raw.rewrittenTopics) ? raw.rewrittenTopics.slice(0, 20) : [],
+    learnedRules: Array.isArray(raw.learnedRules) ? raw.learnedRules.slice(0, 8) : [],
+    regularMembers: Array.isArray(raw.regularMembers) ? raw.regularMembers.slice(0, 20) : [],
+    categoryWeights: normalizeWeightMap(raw.categoryWeights, 20),
+    actionWeights: normalizeWeightMap(raw.actionWeights, 10),
+    topicWeights: normalizeWeightMap(raw.topicWeights, 40),
+    preferredTone: tone,
+    feedbackStats: {
+      approvedCount: Math.max(0, Number(raw.feedbackStats?.approvedCount) || 0),
+      skippedCount: Math.max(0, Number(raw.feedbackStats?.skippedCount) || 0),
+      regenCount: Math.max(0, Number(raw.feedbackStats?.regenCount) || 0),
+      lastUpdatedAt: raw.feedbackStats?.lastUpdatedAt || null,
+    },
+  };
+}
+
+function inferPreferredTone(mem: EditorialMemory): PreferredEditorialTone {
+  const regen = mem.feedbackStats.regenCount;
+  const totalDecisions = mem.feedbackStats.approvedCount + mem.feedbackStats.skippedCount;
+  const pollWeight = mem.actionWeights?.['post_funny_poll_or_debate'] || 0;
+
+  if (regen >= 2 && (totalDecisions === 0 || regen / Math.max(1, totalDecisions) >= 0.3)) {
+    return 'witty_funny';
+  }
+  if (pollWeight >= 3.5) {
+    return 'witty_funny';
+  }
+  if (regen >= 1) {
+    return 'punchy_short';
+  }
+  return 'balanced';
+}
+
+function distillLearnedRules(mem: EditorialMemory): string[] {
+  const rules: string[] = [];
+
+  const catEntries = Object.entries(mem.categoryWeights || {});
+  const favoredCats = catEntries
+    .filter(([, w]) => w >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([k, w]) => `${k} (+${w.toFixed(1)})`);
+  if (favoredCats.length > 0) {
+    rules.push(`Boss preferred categories: ${favoredCats.join(', ')}`);
+  }
+
+  const avoidedCats = catEntries
+    .filter(([, w]) => w <= -2)
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, 3)
+    .map(([k, w]) => `${k} (${w.toFixed(1)})`);
+  if (avoidedCats.length > 0) {
+    rules.push(`Deprioritize low-interest categories: ${avoidedCats.join(', ')}`);
+  }
+
+  const topicEntries = Object.entries(mem.topicWeights || {});
+  const favoredTopics = topicEntries
+    .filter(([, w]) => w >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([k]) => k);
+  if (favoredTopics.length > 0) {
+    rules.push(`Boss approves angles featuring: ${favoredTopics.join(', ')}`);
+  }
+
+  const avoidedTopics = topicEntries
+    .filter(([, w]) => w <= -2)
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, 4)
+    .map(([k]) => k);
+  if (avoidedTopics.length > 0) {
+    rules.push(`Avoid dry/repeated angles around: ${avoidedTopics.join(', ')}`);
+  }
+
+  const actionEntries = Object.entries(mem.actionWeights || {});
+  const topAction = actionEntries.filter(([, w]) => w >= 2.5).sort((a, b) => b[1] - a[1])[0];
+  if (topAction) {
+    rules.push(`Preferred Brain action style: ${topAction[0].toUpperCase()} (+${topAction[1].toFixed(1)})`);
+  }
+
+  if (mem.preferredTone === 'witty_funny') {
+    rules.push('Tone preference: Keep captions witty, punchy & human-funny on first draft.');
+  } else if (mem.preferredTone === 'punchy_short') {
+    rules.push('Tone preference: Keep captions extra crisp and concise.');
+  }
+
+  if (mem.regularMembers.length >= 2) {
+    const topInterests = new Map<string, number>();
+    for (const member of mem.regularMembers) {
+      for (const interest of member.interests) {
+        topInterests.set(interest, (topInterests.get(interest) || 0) + 1);
+      }
+    }
+    const sorted = [...topInterests.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([k]) => k);
+    if (sorted.length > 0) {
+      rules.push(`Active group audience likes: ${sorted.join(', ')}`);
+    }
+  }
+
+  return rules.slice(0, 8);
+}
+
+function applyWeightDecayAndDelta(
+  weights: Record<string, number>,
+  key: string | undefined,
+  delta: number,
+  maxKeys: number
+): Record<string, number> {
+  const decayed: Record<string, number> = {};
+  for (const [k, v] of Object.entries(weights)) {
+    const nextVal = clampAffinity(v * 0.92);
+    if (Math.abs(nextVal) >= 0.05) {
+      decayed[k] = nextVal;
+    }
+  }
+  const cleanKey = String(key || '').trim().toLowerCase();
+  if (cleanKey) {
+    decayed[cleanKey] = clampAffinity((decayed[cleanKey] || 0) + delta);
+  }
+  return normalizeWeightMap(decayed, maxKeys);
+}
+
+export function recordBossFeedback(
+  existing: EditorialMemory | undefined,
+  feedback: {
+    outcome: 'approved' | 'skipped' | 'regenerated';
+    topic: string;
+    category?: string;
+    brainAction?: string;
+  }
+): EditorialMemory {
+  const mem = normalizeEditorialMemory(existing);
+  const cleanTopic = String(feedback.topic || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+  if (!cleanTopic) return mem;
+
+  const label = [feedback.brainAction || feedback.category || '', cleanTopic]
+    .filter(Boolean)
+    .join(': ')
+    .slice(0, 110);
+
+  const catDelta =
+    feedback.outcome === 'approved' ? 2.0 : feedback.outcome === 'skipped' ? -2.0 : -0.4;
+  const topicDelta =
+    feedback.outcome === 'approved' ? 1.5 : feedback.outcome === 'skipped' ? -1.5 : 0;
+
+  mem.categoryWeights = applyWeightDecayAndDelta(
+    mem.categoryWeights || {},
+    feedback.category,
+    catDelta,
+    20
+  );
+  mem.actionWeights = applyWeightDecayAndDelta(
+    mem.actionWeights || {},
+    feedback.brainAction,
+    catDelta,
+    10
+  );
+
+  // Decay topic weights once, then boost/penalize tokens of this topic
+  let nextTopics = applyWeightDecayAndDelta(mem.topicWeights || {}, undefined, 0, 40);
+  if (topicDelta !== 0) {
+    for (const tok of extractMemoryTokens(cleanTopic).slice(0, 5)) {
+      nextTopics[tok] = clampAffinity((nextTopics[tok] || 0) + topicDelta);
+    }
+    nextTopics = normalizeWeightMap(nextTopics, 40);
+  }
+  mem.topicWeights = nextTopics;
+
+  if (feedback.outcome === 'approved') {
+    mem.feedbackStats.approvedCount += 1;
+    mem.approvedTopics = [label, ...mem.approvedTopics.filter((t) => t !== label)].slice(0, 20);
+  } else if (feedback.outcome === 'skipped') {
+    mem.feedbackStats.skippedCount += 1;
+    mem.skippedTopics = [label, ...mem.skippedTopics.filter((t) => t !== label)].slice(0, 20);
+  } else {
+    mem.feedbackStats.regenCount += 1;
+    mem.rewrittenTopics = [label, ...mem.rewrittenTopics.filter((t) => t !== label)].slice(0, 20);
+  }
+
+  mem.preferredTone = inferPreferredTone(mem);
+  mem.feedbackStats.lastUpdatedAt = new Date().toISOString();
+  mem.learnedRules = distillLearnedRules(mem);
+  return mem;
+}
+
+export function scoreSignalByPreference(
+  signal: ScoutSignal,
+  editorial: EditorialMemory | undefined
+): number {
+  const mem = normalizeEditorialMemory(editorial);
+  const catWeight = mem.categoryWeights?.[signal.category.toLowerCase()] || 0;
+  const topicTokens = extractMemoryTokens(`${signal.title} ${signal.summary || ''}`);
+
+  let topicScore = 0;
+  let matched = 0;
+  for (const tok of topicTokens) {
+    const w = mem.topicWeights?.[tok];
+    if (typeof w === 'number') {
+      topicScore += w;
+      matched += 1;
+    }
+  }
+  const normalizedTopicScore = matched > 0 ? Math.max(-6, Math.min(6, topicScore / Math.sqrt(matched))) : 0;
+  const stageBonus =
+    signal.hypeStage === 'festival'
+      ? 2.0
+      : signal.hypeStage === 'post_release'
+        ? 1.5
+        : signal.isHypeEvent
+          ? 0.8
+          : 0;
+
+  return Math.round((catWeight + normalizedTopicScore + stageBonus) * 100) / 100;
+}
+
+export function rankSignalsByPreference(
+  signals: ScoutSignal[],
+  editorial: EditorialMemory | undefined
+): Array<{ signal: ScoutSignal; preferenceScore: number }> {
+  return signals
+    .map((signal, index) => ({
+      signal,
+      preferenceScore: scoreSignalByPreference(signal, editorial),
+      index,
+    }))
+    .sort((a, b) => b.preferenceScore - a.preferenceScore || a.index - b.index)
+    .map(({ signal, preferenceScore }) => ({ signal, preferenceScore }));
+}
+
+export function buildPreferenceGuidanceForDraft(editorial: EditorialMemory | undefined): string {
+  const mem = normalizeEditorialMemory(editorial);
+  const parts: string[] = [];
+
+  if (mem.preferredTone === 'witty_funny') {
+    parts.push('Learned Boss Tone: Extra witty, playful & punchy Hinglish (avoid dry textbook reporting).');
+  } else if (mem.preferredTone === 'punchy_short') {
+    parts.push('Learned Boss Tone: Ultra-crisp, tight Hinglish sentences.');
+  }
+
+  if (mem.learnedRules.length > 0) {
+    parts.push(...mem.learnedRules.slice(0, 3));
+  }
+
+  return parts.join(' | ').slice(0, 320);
+}
+
+const MEMBER_INTEREST_KEYWORDS = [
+  'thriller', 'horror', 'comedy', 'action', 'sci-fi', 'scifi', 'anime', 'marvel', 'avengers',
+  'bollywood', 'hollywood', 'south', 'kdrama', 'korean', 'mystery', 'crime', 'romance',
+];
+
+export function recordGroupMemberInteraction(
+  existing: EditorialMemory | undefined,
+  params: { authorName: string; message: string }
+): EditorialMemory {
+  const mem = normalizeEditorialMemory(existing);
+  const name = String(params.authorName || '').trim().slice(0, 32);
+  if (!name || name.toLowerCase() === 'member' || name.toLowerCase().includes('movie-dost')) {
+    return mem;
+  }
+
+  const lower = String(params.message || '').toLowerCase();
+  const detected = MEMBER_INTEREST_KEYWORDS.filter((kw) => lower.includes(kw));
+  const nowIso = new Date().toISOString();
+
+  const idx = mem.regularMembers.findIndex((m) => m.name.toLowerCase() === name.toLowerCase());
+  if (idx >= 0) {
+    const prev = mem.regularMembers[idx];
+    const mergedInterests = Array.from(new Set([...detected, ...prev.interests])).slice(0, 6);
+    const updated = {
+      ...prev,
+      interests: mergedInterests,
+      interactionCount: prev.interactionCount + 1,
+      lastSeenAt: nowIso,
+    };
+    const rest = mem.regularMembers.filter((_, i) => i !== idx);
+    mem.regularMembers = [updated, ...rest].slice(0, 20);
+  } else {
+    mem.regularMembers = [
+      {
+        name,
+        interests: detected.slice(0, 6),
+        interactionCount: 1,
+        lastSeenAt: nowIso,
+      },
+      ...mem.regularMembers,
+    ].slice(0, 20);
+  }
+
+  mem.learnedRules = distillLearnedRules(mem);
+  return mem;
+}
+
+export function buildMemoryContextBrief(state: WorkspaceState): string {
+  const activeEvents = pruneActiveEvents(state.activeEvents);
+  const editorial = normalizeEditorialMemory(state.editorialMemory);
+  const turns = pruneGroupConversationLog(state.groupConversationLog);
+
+  const lines: string[] = [];
+
+  if (activeEvents.length > 0) {
+    lines.push('ACTIVE STORYLINES / EVENTS (Layer 1 Working Memory):');
+    for (const evt of activeEvents.slice(0, 5)) {
+      lines.push(`- [${evt.stage}] ${evt.topic}${evt.notes ? ` (${evt.notes})` : ''}`);
+    }
+  }
+
+  if (editorial.learnedRules.length > 0 || editorial.approvedTopics.length > 0 || editorial.skippedTopics.length > 0) {
+    lines.push('LEARNED BOSS TASTE & PREFERENCES (Layer 3 Long-Term Memory):');
+    for (const rule of editorial.learnedRules.slice(0, 5)) {
+      lines.push(`- Rule: ${rule}`);
+    }
+    if (editorial.skippedTopics.length > 0) {
+      lines.push(`- Recently skipped by Boss: ${editorial.skippedTopics.slice(0, 3).join(' | ')}`);
+    }
+    if (editorial.approvedTopics.length > 0) {
+      lines.push(`- Recently approved by Boss: ${editorial.approvedTopics.slice(0, 3).join(' | ')}`);
+    }
+  }
+
+  if (editorial.regularMembers.length > 0) {
+    const regulars = editorial.regularMembers
+      .slice(0, 5)
+      .map((m) => `${m.name}${m.interests.length > 0 ? ` (${m.interests.slice(0, 3).join('/')})` : ''}`);
+    lines.push(`GROUP REGULARS: ${regulars.join(', ')}`);
+  }
+
+  if (turns.length > 0) {
+    lines.push(`RECENT GROUP CONVERSATION TURNS (${turns.length} persisted across restarts):`);
+    for (const t of turns.slice(-6)) {
+      lines.push(`- ${t.authorName}: "${t.text.slice(0, 120)}"`);
+    }
+  }
+
+  return lines.join('\n');
 }
 
 export function createDefaultGroupBridge(channelHandle?: string): GroupBridgeConfig {

@@ -1,5 +1,11 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import type { DostConfig, DostDownloadButton, PosterTheme, ScoutSignal } from '../src/types.ts';
+import type {
+  DostConfig,
+  DostDownloadButton,
+  EditorialMemberProfile,
+  PosterTheme,
+  ScoutSignal,
+} from '../src/types.ts';
 import {
   buildDownloadButtonsForReply,
   buildMovieDostGrounding,
@@ -216,6 +222,204 @@ async function tryGroqChat(
   return null;
 }
 
+export const GROQ_VISION_MODELS = ['qwen/qwen3.8-27b'] as const;
+
+export interface VisionAnalysisResult {
+  detectedTitle: string;
+  extractedText: string;
+  releaseOrEventHint: string;
+  visualMood: string;
+  summary: string;
+  engineUsed: string;
+}
+
+export function isSafePublicImageUrl(url: string | undefined): boolean {
+  if (!url || !url.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchSafeImageAsBase64(
+  url: string
+): Promise<{ base64: string; mimeType: string } | null> {
+  if (!isSafePublicImageUrl(url)) return null;
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'FlimfyBoxVision/1.0' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!contentType.startsWith('image/')) return null;
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength < 128 || arr.byteLength > 4 * 1024 * 1024) return null;
+    return {
+      base64: Buffer.from(arr).toString('base64'),
+      mimeType: contentType,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseVisionAnalysisJson(
+  rawText: string,
+  engineUsed: string
+): VisionAnalysisResult | null {
+  const cleaned = cleanGroqOutput(rawText);
+  if (!cleaned) return null;
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = JSON.parse(cleaned) as Record<string, unknown>;
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (match) {
+      try {
+        parsed = JSON.parse(match[0]) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+  if (!parsed) return null;
+  const detectedTitle = String(parsed.detectedTitle || '').trim().slice(0, 120);
+  const extractedText = String(parsed.extractedText || '').trim().slice(0, 260);
+  const releaseOrEventHint = String(parsed.releaseOrEventHint || '').trim().slice(0, 120);
+  const visualMood = String(parsed.visualMood || '').trim().slice(0, 80);
+  const summary = String(parsed.summary || '').trim().slice(0, 300);
+  if (!detectedTitle && !extractedText && !summary) return null;
+  return {
+    detectedTitle,
+    extractedText,
+    releaseOrEventHint,
+    visualMood,
+    summary: summary || [detectedTitle, extractedText].filter(Boolean).join(' — '),
+    engineUsed,
+  };
+}
+
+export async function analyzeImageWithFreeVision(params: {
+  imageBase64?: string;
+  mimeType?: string;
+  imageUrl?: string;
+  promptHint?: string;
+}): Promise<VisionAnalysisResult | null> {
+  let base64 = params.imageBase64?.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim() || '';
+  let mimeType = params.mimeType?.trim() || 'image/jpeg';
+
+  if (!base64 && params.imageUrl) {
+    const fetched = await fetchSafeImageAsBase64(params.imageUrl);
+    if (!fetched) return null;
+    base64 = fetched.base64;
+    mimeType = fetched.mimeType;
+  }
+  if (!base64) return null;
+
+  const instruction = [
+    'You are looking at a cinema/entertainment poster, YouTube thumbnail, or Telegram screenshot for FlimfyBox.',
+    params.promptHint ? `Context hint: ${params.promptHint.slice(0, 180)}` : '',
+    'Read ALL visible text (movie title, release date, OTT platform, cast, trailer/special look label) and describe the scene/mood.',
+    'Return STRICT JSON ONLY with keys:',
+    '{ "detectedTitle": "movie/show title if visible else empty", "extractedText": "exact key text/dates/cast visible on image", "releaseOrEventHint": "release date or event type like Trailer/Poster/Announcement", "visualMood": "2-4 word vibe", "summary": "1-2 concise sentences summarizing what is in this image" }',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  // 1. Primary: Groq Free Vision (qwen/qwen3.8-27b)
+  const groqKey = (process.env.GROQ_API_KEY || '').trim().replace(/^['"]|['"]$/g, '');
+  if (groqKey) {
+    for (const model of GROQ_VISION_MODELS) {
+      try {
+        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${groqKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.2,
+            max_tokens: 280,
+            response_format: { type: 'json_object' },
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: instruction },
+                  { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64}` } },
+                ],
+              },
+            ],
+          }),
+          signal: AbortSignal.timeout(18000),
+        });
+        if (!res.ok) continue;
+        const data = (await res.json()) as {
+          model?: string;
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const content = data.choices?.[0]?.message?.content || '';
+        const parsed = parseVisionAnalysisJson(content, `Groq Vision (${data.model || model})`);
+        if (parsed) return parsed;
+      } catch {
+        // Fall through to Gemini Vision fallback
+      }
+    }
+  }
+
+  // 2. Fallback: Gemini Free Vision when GEMINI_API_KEY is configured
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    try {
+      const ai = getGeminiClient();
+      for (const model of GEMINI_FALLBACK_MODELS) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { text: instruction },
+                  { inlineData: { data: base64, mimeType } },
+                ],
+              },
+            ],
+            config: { responseMimeType: 'application/json' },
+          });
+          const text = (response.text ?? '').trim();
+          const parsed = parseVisionAnalysisJson(text, `Gemini Vision (${model})`);
+          if (parsed) return parsed;
+        } catch {
+          // Try next Gemini model
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return null;
+}
+
 export async function callFreeTierJsonLlm(
   systemPrompt: string,
   userPrompt: string
@@ -281,6 +485,7 @@ export async function generateCreativeDraft(params: {
   contextSummary: string;
   hypeStage: 'pre_hype' | 'post_release' | 'festival' | 'standard';
   bossDirection?: string;
+  preferenceGuidance?: string;
   brandName: string;
   channelHandle: string;
 }): Promise<GeneratedDraftPayload> {
@@ -297,6 +502,7 @@ export async function generateCreativeDraft(params: {
     `Topic: ${params.topicTitle}`,
     `Context: ${params.contextSummary}`,
     `Stage: ${stageInstruction}`,
+    params.preferenceGuidance ? `Learned Boss Preference: ${params.preferenceGuidance}` : '',
     params.bossDirection ? `Boss Note: ${params.bossDirection}` : '',
     'Return strict JSON with keys:',
     '- kicker: 1-2 words (e.g. TRAILER DROP, NEW UPDATE, OTT DROP)',
@@ -449,6 +655,7 @@ export async function generateMovieDostReply(params: {
   config: DostConfig;
   signals?: ScoutSignal[];
   recentMovieRecs7d?: string[];
+  memberProfile?: EditorialMemberProfile;
   brandName?: string;
   forceReply?: boolean;
 }): Promise<{
@@ -569,11 +776,16 @@ GOOD EXAMPLES OF EXACT TONE:
     .map((m) => `${m.authorName}: ${m.text}`)
     .join('\n');
 
+  const memberMemoryLine =
+    params.memberProfile && params.memberProfile.interests.length > 0
+      ? `\nMember memory (${params.authorName}, ${params.memberProfile.interactionCount} chats): usually likes ${params.memberProfile.interests.join(', ')}.`
+      : '';
+
   const userPrompt = `LIVE VERIFIED HEADLINES (Check dates vs today ${grounding.istDateIso}):
 ${factsBlock}
 
 FLIMFYBOX CATALOG CHECK (Read-Only · content_tier = 'standard' ONLY):
-${catalogBlock}
+${catalogBlock}${memberMemoryLine}
 
 Recent group chat:
 ${historyText || '(Fresh message)'}

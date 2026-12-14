@@ -15,15 +15,24 @@ const YOUTUBE_CHANNELS: Array<{ name: string; id: string }> = [
   { name: 'Sony Pictures India', id: 'UCd1fG61K6mR1A33s2V15L2A' },
 ];
 
-const INDIAN_FESTIVALS: Array<{ mmdd: string; name: string; angle: string }> = [
+const INDIAN_FESTIVALS: Array<{ mmdd?: string; yyyymmdd?: string; name: string; angle: string }> = [
   { mmdd: '01-01', name: 'New Year Cinema Special', angle: 'Most awaited Bollywood & Hollywood movies of the year + fan poll' },
   { mmdd: '01-26', name: 'Republic Day', angle: 'Top patriotic Indian films to watch today + FlimfyBox tribute poster' },
   { mmdd: '02-14', name: "Valentine's Day", angle: 'Singles vs Couples Bollywood watchlist — funny Hinglish debate' },
-  { mmdd: '03-04', name: 'Holi Special', angle: 'Iconic Bollywood Holi scenes & colourful festive FlimfyBox wishes' },
-  { mmdd: '03-20', name: 'Eid-ul-Fitr', angle: 'Eid Mubarak + biggest Eid box-office blockbusters poll' },
+  // Lunar calendar festivals vary each year — explicit multi-year IST dates
+  { yyyymmdd: '2026-03-04', name: 'Holi Special', angle: 'Iconic Bollywood Holi scenes & colourful festive FlimfyBox wishes' },
+  { yyyymmdd: '2027-03-22', name: 'Holi Special', angle: 'Iconic Bollywood Holi scenes & colourful festive FlimfyBox wishes' },
+  { yyyymmdd: '2028-03-11', name: 'Holi Special', angle: 'Iconic Bollywood Holi scenes & colourful festive FlimfyBox wishes' },
+  { yyyymmdd: '2026-03-20', name: 'Eid-ul-Fitr', angle: 'Eid Mubarak + biggest Eid box-office blockbusters poll' },
+  { yyyymmdd: '2027-03-10', name: 'Eid-ul-Fitr', angle: 'Eid Mubarak + biggest Eid box-office blockbusters poll' },
+  { yyyymmdd: '2028-02-27', name: 'Eid-ul-Fitr', angle: 'Eid Mubarak + biggest Eid box-office blockbusters poll' },
   { mmdd: '08-15', name: 'Independence Day', angle: 'August 15 box office clash review + classic patriotic cinema' },
-  { mmdd: '10-20', name: 'Dussehra Special', angle: 'Greatest cinema villains of all time — Bollywood vs Hollywood poll' },
-  { mmdd: '11-08', name: 'Diwali Mega Special', angle: 'Happy Diwali FlimfyBox family — Diwali box-office dhamaka & family movie night picks' },
+  { yyyymmdd: '2026-10-20', name: 'Dussehra Special', angle: 'Greatest cinema villains of all time — Bollywood vs Hollywood poll' },
+  { yyyymmdd: '2027-10-10', name: 'Dussehra Special', angle: 'Greatest cinema villains of all time — Bollywood vs Hollywood poll' },
+  { yyyymmdd: '2028-09-28', name: 'Dussehra Special', angle: 'Greatest cinema villains of all time — Bollywood vs Hollywood poll' },
+  { yyyymmdd: '2026-11-08', name: 'Diwali Mega Special', angle: 'Happy Diwali FlimfyBox family — Diwali box-office dhamaka & family movie night picks' },
+  { yyyymmdd: '2027-10-29', name: 'Diwali Mega Special', angle: 'Happy Diwali FlimfyBox family — Diwali box-office dhamaka & family movie night picks' },
+  { yyyymmdd: '2028-10-17', name: 'Diwali Mega Special', angle: 'Happy Diwali FlimfyBox family — Diwali box-office dhamaka & family movie night picks' },
   { mmdd: '12-25', name: 'Christmas & Year-End', angle: 'Cozy winter binge list + Best Film of the Year community poll' },
 ];
 
@@ -58,15 +67,19 @@ function detectHype(text: string): { isHypeEvent: boolean; hypeStage: HypeStage 
   return { isHypeEvent: hasHypeKeyword, hypeStage: 'standard' };
 }
 
-function getFestivalSignals(): ScoutSignal[] {
-  const istNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+export function getFestivalSignals(nowOverride?: Date): ScoutSignal[] {
+  const baseDate = nowOverride || new Date();
+  const istNow = new Date(baseDate.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
   const mm = String(istNow.getMonth() + 1).padStart(2, '0');
   const dd = String(istNow.getDate()).padStart(2, '0');
   const mmdd = `${mm}-${dd}`;
   const yyyy = istNow.getFullYear();
+  const yyyymmdd = `${yyyy}-${mmdd}`;
 
   // Strictly match ONLY today's real IST date against verified Indian festivals
-  const matched = INDIAN_FESTIVALS.filter((f) => f.mmdd === mmdd);
+  const matched = INDIAN_FESTIVALS.filter(
+    (f) => (f.yyyymmdd && f.yyyymmdd === yyyymmdd) || (f.mmdd && f.mmdd === mmdd)
+  );
   if (matched.length > 0) {
     return matched.map((f) => ({
       id: makeId('fest', `${yyyy}-${mmdd}_${f.name}`),

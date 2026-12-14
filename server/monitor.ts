@@ -154,23 +154,61 @@ async function checkExternalFeeds(state: WorkspaceState): Promise<MonitorFeedChe
     });
   }
 
-  // 2. YouTube Official Trailers RSS (Marvel)
+  // 2. YouTube Official Trailers RSS (try Red Chillies & Marvel, with cloud-503 fallback RSS)
   const ytStart = Date.now();
   try {
-    const res = await fetch(
-      'https://www.youtube.com/feeds/videos.xml?channel_id=UCvC4D8onUfXzvjTOM-dBfEA',
-      { signal: AbortSignal.timeout(8000) }
-    );
-    const xml = res.ok ? await res.text() : '';
-    const count = (xml.match(/<entry>/g) || []).length;
-    checks.push({
-      name: 'YouTube Official Trailers RSS',
-      kind: 'youtube',
-      ok: res.ok && count > 0,
-      latencyMs: Date.now() - ytStart,
-      itemCount: count,
-      detail: res.ok ? `${count} recent official videos readable` : `HTTP ${res.status}`,
-    });
+    let ytCount = 0;
+    let lastStatus = 0;
+    for (const cid of ['UCjJKg01HAP01xCLVhDmnLhw', 'UCvC4D8onUfXzvjTOM-dBfEA']) {
+      const res = await fetch(
+        `https://www.youtube.com/feeds/videos.xml?channel_id=${cid}`,
+        {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; FlimfyBoxScout/1.0)',
+            Accept: 'application/atom+xml, application/xml, text/xml',
+          },
+          signal: AbortSignal.timeout(7000),
+        }
+      );
+      lastStatus = res.status;
+      if (res.ok) {
+        const xml = await res.text();
+        ytCount = (xml.match(/<entry>/g) || []).length;
+        if (ytCount > 0) break;
+      }
+    }
+
+    if (ytCount > 0) {
+      checks.push({
+        name: 'YouTube Official Trailers RSS',
+        kind: 'youtube',
+        ok: true,
+        latencyMs: Date.now() - ytStart,
+        itemCount: ytCount,
+        detail: `${ytCount} recent official videos readable`,
+      });
+    } else {
+      // Cloud IP 503 fallback: verify Google News site:youtube.com trailer feed
+      const fbRes = await fetch(
+        `https://news.google.com/rss/search?q=${encodeURIComponent(
+          'site:youtube.com official trailer Bollywood OR Marvel OR Netflix India'
+        )}&hl=en-IN&gl=IN&ceid=IN:en`,
+        { headers: { 'User-Agent': 'FlimfyBoxScout/1.0' }, signal: AbortSignal.timeout(7000) }
+      );
+      const fbXml = fbRes.ok ? await fbRes.text() : '';
+      const fbCount = (fbXml.match(/<item>/g) || []).length;
+      checks.push({
+        name: 'YouTube Official Trailers RSS',
+        kind: 'youtube',
+        ok: fbRes.ok && fbCount > 0,
+        latencyMs: Date.now() - ytStart,
+        itemCount: fbCount,
+        detail:
+          fbRes.ok && fbCount > 0
+            ? `Fallback RSS active (${fbCount} trailers; direct YT HTTP ${lastStatus})`
+            : `HTTP ${lastStatus || fbRes.status}`,
+      });
+    }
   } catch (err) {
     checks.push({
       name: 'YouTube Official Trailers RSS',

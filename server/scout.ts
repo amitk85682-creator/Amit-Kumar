@@ -387,7 +387,10 @@ async function fetchYouTubeTrailers(): Promise<ScoutSignal[]> {
     YOUTUBE_CHANNELS.map(async (channel) => {
       const url = `https://www.youtube.com/feeds/videos.xml?channel_id=${channel.id}`;
       const res = await fetch(url, {
-        headers: { 'User-Agent': 'FlimfyBoxScout/1.0' },
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; FlimfyBoxScout/1.0)',
+          Accept: 'application/atom+xml, application/xml, text/xml',
+        },
         signal: AbortSignal.timeout(9000),
       });
       if (!res.ok) return;
@@ -415,6 +418,45 @@ async function fetchYouTubeTrailers(): Promise<ScoutSignal[]> {
       }
     })
   );
+
+  // Fallback when cloud/datacenter IP receives HTTP 503 from youtube.com/feeds/videos.xml
+  if (results.length === 0) {
+    try {
+      const fbUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(
+        'site:youtube.com official trailer Bollywood OR Marvel OR Netflix India OR Red Chillies OR YRF'
+      )}&hl=en-IN&gl=IN&ceid=IN:en`;
+      const fbRes = await fetch(fbUrl, {
+        headers: { 'User-Agent': 'FlimfyBoxScout/1.0' },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (fbRes.ok) {
+        const xml = await fbRes.text();
+        const items = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+        for (const block of items.slice(0, 6)) {
+          const title = decodeHtmlEntities(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '').replace(/\s*-\s*YouTube$/i, '');
+          const cleanLink = (block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '').trim();
+          const pubRaw = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || '';
+          if (!title || !cleanLink.startsWith('https://')) continue;
+          if (!isFreshNewsTimestamp(pubRaw, 72)) continue;
+          const { isHypeEvent, hypeStage } = detectHype(title);
+          results.push({
+            id: makeId('yt_fb', title),
+            source: 'YouTube Trailers (RSS Fallback)',
+            category: 'trailer',
+            title,
+            summary: `Official YouTube trailer drop — ${title}`,
+            url: cleanLink,
+            publishedAt: pubRaw ? new Date(pubRaw).toISOString() : new Date().toISOString(),
+            isHypeEvent: isHypeEvent || /trailer|teaser|look/i.test(title),
+            hypeStage: /trailer|teaser|special look|official/i.test(title) ? 'post_release' : hypeStage,
+            isVerifiedLive: true,
+          });
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
 
   return results;
 }

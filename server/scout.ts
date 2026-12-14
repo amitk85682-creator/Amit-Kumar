@@ -58,13 +58,33 @@ function decodeHtmlEntities(input: string): string {
 function detectHype(text: string): { isHypeEvent: boolean; hypeStage: HypeStage } {
   const lower = text.toLowerCase();
   const hasHypeKeyword = /(trailer|teaser|special look|first look|avengers|doomsday|box office|release date|sequel|official|ott release|blockbuster)/.test(lower);
-  if (/(dropping today|coming today|tonight|countdown|upcoming|aane wala|set to release)/.test(lower)) {
+  if (/(to release today|releasing today|what to expect|ahead of|set to drop|dropping today|coming today|tonight|countdown|upcoming|aane wala|set to release)/.test(lower)) {
     return { isHypeEvent: true, hypeStage: 'pre_hype' };
   }
-  if (/(official trailer|special look|teaser out|out now|just dropped|review)/.test(lower)) {
+  if (/(official trailer|special look|teaser out|out now|just dropped|trailer review|movie review)/.test(lower)) {
     return { isHypeEvent: true, hypeStage: 'post_release' };
   }
   return { isHypeEvent: hasHypeKeyword, hypeStage: 'standard' };
+}
+
+const CLICKBAIT_TITLE_RE = /\b(2000-crore|1000-crore tsunami|will blow your mind|you won't believe)\b/i;
+const UNTRUSTED_OUTLET_RE = /\b(howl\.link|bit\.ly|tinyurl)\b/i;
+
+export function isCredibleEntertainmentHeadline(rawTitle: string): boolean {
+  const clean = String(rawTitle || '').trim();
+  if (!clean || clean.length < 16) return false;
+  if (CLICKBAIT_TITLE_RE.test(clean)) return false;
+  const outletPart = clean.match(/\s[-|–—]\s([^|–—-]{2,50})$/)?.[1] || '';
+  if (outletPart && UNTRUSTED_OUTLET_RE.test(outletPart)) return false;
+  return true;
+}
+
+function cleanGoogleNewsDescription(descRaw: string, title: string): string {
+  // Google News RSS <description> contains <ol><li>...</li></ol> of multiple outlets; grab only the first snippet
+  const firstLi = descRaw.match(/<li[^>]*>([\s\S]*?)<\/li>/i)?.[1] || descRaw;
+  const decoded = decodeHtmlEntities(firstLi).replace(/\s+/g, ' ').trim();
+  if (!decoded || decoded.toLowerCase() === title.toLowerCase()) return '';
+  return decoded.slice(0, 200);
 }
 
 export function getFestivalSignals(nowOverride?: Date): ScoutSignal[] {
@@ -157,13 +177,14 @@ async function fetchGoogleNews(): Promise<ScoutSignal[]> {
         const title = decodeHtmlEntities(titleRaw);
         const cleanLink = linkRaw.trim();
         if (!title || !cleanLink.startsWith('https://')) continue;
+        if (!isCredibleEntertainmentHeadline(title)) continue;
         const { isHypeEvent, hypeStage } = detectHype(title);
         results.push({
           id: makeId('gnews', title),
           source: 'Google News RSS',
           category,
           title,
-          summary: decodeHtmlEntities(descRaw).slice(0, 200) || `Trending ${category} entertainment story from India RSS.`,
+          summary: cleanGoogleNewsDescription(descRaw, title) || title,
           url: cleanLink,
           publishedAt: pubRaw ? new Date(pubRaw).toISOString() : new Date().toISOString(),
           isHypeEvent,
@@ -439,28 +460,103 @@ function extractYouTubeVideoId(url?: string): string | null {
   return shortMatch?.[1] || null;
 }
 
-function buildTmdbSearchCandidates(rawTitle: string): string[] {
+export function buildTmdbSearchCandidates(rawTitle: string): string[] {
+  const candidates: string[] = [];
+
+  // 1. Quoted title takes top priority (e.g., "Shah Rukh Khan's 'King' Trailer..." -> "King")
+  const quotedMatches = [...rawTitle.matchAll(/['"‘’“”]([A-Za-z0-9][A-Za-z0-9\s:.-]{1,40})['"‘’“”]/g)];
+  for (const m of quotedMatches) {
+    const q = m[1].trim();
+    if (q.length >= 2 && !/^(trailer|teaser|review|official)$/i.test(q)) {
+      candidates.push(q);
+    }
+  }
+
+  // 2. Title before colon often names the film (e.g., "King trailer to release today: What to expect...")
+  const beforeColon = rawTitle.split(/[:|–—-]/)[0] || '';
+  const cleanBeforeColon = beforeColon
+    .replace(/\b(official|trailer|teaser|special look|first look|to release today|releasing today|drop|drops|dropped|out now|release date|box office|collection|review|update|news|netflix|prime video|hotstar|jiohotstar|ott|hindi|dubbed|full movie|watch|breaking|marvel|bollywood|hollywood|what to expect)\b/gi, ' ')
+    .replace(/['"‘’“”!?()[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleanBeforeColon.length >= 2 && cleanBeforeColon.split(/\s+/).length <= 4) {
+    candidates.push(cleanBeforeColon);
+  }
+
   const withoutOutlet = rawTitle
     .replace(/\s[-|–—]\s[^-|–—]{2,50}$/, '')
-    .replace(/\b(official|trailer|teaser|special look|first look|drop|drops|dropped|out now|release date|box office|collection|review|update|news|netflix|prime video|hotstar|jiohotstar|ott|hindi|dubbed|full movie|watch|breaking|marvel|bollywood|hollywood)\b/gi, ' ')
-    .replace(/[|!?:;"'()[\]]+/g, ' ')
+    .replace(/\b(shah rukh khan'?s?|salman khan'?s?|ranbir kapoor'?s?|hrithik roshan'?s?|prabhas'?s?|allu arjun'?s?|shraddha kapoor'?s?|suhana khan'?s?)\b/gi, ' ')
+    .replace(/\b(official|trailer|teaser|special look|first look|to release today|releasing today|what to expect|drop|drops|dropped|out now|release date|box office|collection|review|update|news|netflix|prime video|hotstar|jiohotstar|ott|hindi|dubbed|full movie|watch|breaking|marvel|bollywood|hollywood)\b/gi, ' ')
+    .replace(/[|!?:;"'‘’“”()[\]]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
-  const candidates: string[] = [];
   if (withoutOutlet.length >= 2) candidates.push(withoutOutlet.slice(0, 50));
 
   const words = withoutOutlet.split(/\s+/).filter((w) => w.length >= 2);
   if (words.length >= 3) candidates.push(words.slice(0, 3).join(' '));
   if (words.length >= 2) candidates.push(words.slice(0, 2).join(' '));
-  if (words.length >= 1 && words[0].length >= 4) candidates.push(words[0]);
+  if (words.length >= 1 && words[0].length >= 3) candidates.push(words[0]);
 
-  return Array.from(new Set(candidates.map((c) => c.trim()).filter((c) => c.length >= 2))).slice(0, 3);
+  return Array.from(new Set(candidates.map((c) => c.trim()).filter((c) => c.length >= 2))).slice(0, 4);
+}
+
+interface TmdbTitleMatch {
+  title?: string;
+  name?: string;
+  release_date?: string;
+  first_air_date?: string;
+  backdrop_path?: string | null;
+  poster_path?: string | null;
+  popularity?: number;
+}
+
+export function pickBestTmdbMovieOrTvBackdrop(
+  results: TmdbTitleMatch[],
+  query: string,
+  preferIndianOrRecentYear = true
+): string | undefined {
+  const normQ = query.trim().toLowerCase();
+  const currentYear = new Date().getFullYear();
+
+  const scored = results
+    .filter((r) => Boolean(r.backdrop_path || r.poster_path))
+    .map((r) => {
+      const title = String(r.title || r.name || '').trim().toLowerCase();
+      const dateStr = String(r.release_date || r.first_air_date || '');
+      const year = Number(dateStr.slice(0, 4)) || 0;
+      let score = 0;
+
+      // Exact title match beats partial matches like "The Lion King" or "Return of the King"
+      if (title === normQ) score += 120;
+      else if (title.startsWith(normQ)) score += 35;
+      else if (title.includes(normQ)) score += 15;
+
+      // Prefer recent or upcoming releases over 20-year-old classics
+      if (preferIndianOrRecentYear && year >= currentYear - 2 && year <= currentYear + 3) {
+        score += 55;
+      } else if (year > 0 && year < currentYear - 10) {
+        score -= 15;
+      }
+
+      // Strongly prefer landscape 16:9 backdrop over vertical poster
+      if (r.backdrop_path) score += 30;
+      score += Math.min(20, (r.popularity || 0) / 10);
+
+      return { r, score };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  const best = scored[0]?.r;
+  if (!best) return undefined;
+  if (best.backdrop_path) return `https://image.tmdb.org/t/p/w1280${best.backdrop_path}`;
+  if (best.poster_path) return `https://image.tmdb.org/t/p/w780${best.poster_path}`;
+  return undefined;
 }
 
 /**
- * Resolves a real HD visual (YouTube thumbnail or TMDB movie/TV backdrop/poster)
- * so autonomous news/trailer posts NEVER go out as ugly bare text without a photo.
+ * Resolves a real HD LANDSCAPE visual (YouTube thumbnail or TMDB movie/TV backdrop)
+ * so autonomous news/trailer posts NEVER use cropped actor portrait headshots.
  */
 export async function resolveVisualBackdropForTopic(params: {
   title: string;
@@ -482,34 +578,22 @@ export async function resolveVisualBackdropForTopic(params: {
   if (apiKey) {
     const isBearer = apiKey.startsWith('eyJ');
     for (const query of candidates) {
-      try {
-        const tmdbUrl = isBearer
-          ? `https://api.themoviedb.org/3/search/multi?query=${encodeURIComponent(query)}&include_adult=false&language=en-US`
-          : `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(apiKey)}&query=${encodeURIComponent(query)}&include_adult=false&language=en-US`;
-        const res = await fetch(tmdbUrl, {
-          headers: isBearer ? { Authorization: `Bearer ${apiKey}` } : undefined,
-          signal: AbortSignal.timeout(6000),
-        });
-        if (!res.ok) continue;
-        const data = (await res.json()) as {
-          results?: Array<{
-            media_type?: string;
-            backdrop_path?: string | null;
-            poster_path?: string | null;
-            profile_path?: string | null;
-            popularity?: number;
-          }>;
-        };
-        const ranked = (data.results || [])
-          .filter((r) => r.backdrop_path || r.poster_path || r.profile_path)
-          .sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
-
-        const best = ranked[0];
-        if (best?.backdrop_path) return `https://image.tmdb.org/t/p/w1280${best.backdrop_path}`;
-        if (best?.poster_path) return `https://image.tmdb.org/t/p/w780${best.poster_path}`;
-        if (best?.profile_path) return `https://image.tmdb.org/t/p/w780${best.profile_path}`;
-      } catch {
-        // Try next candidate
+      for (const endpoint of ['movie', 'tv'] as const) {
+        try {
+          const tmdbUrl = isBearer
+            ? `https://api.themoviedb.org/3/search/${endpoint}?query=${encodeURIComponent(query)}&include_adult=false&language=en-US`
+            : `https://api.themoviedb.org/3/search/${endpoint}?api_key=${encodeURIComponent(apiKey)}&query=${encodeURIComponent(query)}&include_adult=false&language=en-US`;
+          const res = await fetch(tmdbUrl, {
+            headers: isBearer ? { Authorization: `Bearer ${apiKey}` } : undefined,
+            signal: AbortSignal.timeout(6000),
+          });
+          if (!res.ok) continue;
+          const data = (await res.json()) as { results?: TmdbTitleMatch[] };
+          const pickedUrl = pickBestTmdbMovieOrTvBackdrop(data.results || [], query);
+          if (pickedUrl) return pickedUrl;
+        } catch {
+          // Try next candidate/endpoint
+        }
       }
     }
   }

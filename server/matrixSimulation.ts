@@ -31,7 +31,13 @@ import {
   scoreSignalByPreference,
   upsertActiveEvent,
 } from './memoryBridge.ts';
-import { getFestivalSignals } from './scout.ts';
+import { enforceHeadlineAndCaptionTruth } from './executiveBrain.ts';
+import {
+  buildTmdbSearchCandidates,
+  getFestivalSignals,
+  isCredibleEntertainmentHeadline,
+  pickBestTmdbMovieOrTvBackdrop,
+} from './scout.ts';
 
 function runScenario(
   id: string,
@@ -795,7 +801,80 @@ export function runMatrixSimulation(liveState?: WorkspaceState): MatrixSimulatio
     )
   );
 
-  // ==================== DIMENSION 10: LIVE WORKSPACE STATE AUDIT (IF PROVIDED) ====================
+  // ==================== DIMENSION 10: NEWS QUALITY & LANDSCAPE POSTER MATRIX ====================
+  scenarios.push(
+    runScenario(
+      'Q1',
+      'News & Poster Quality',
+      'Movie-first TMDB extraction picks King (2026) landscape backdrop over classics/actors',
+      'Extracts "King" first and chooses 2026 King backdrop_path over Lion King / Return of the King',
+      () => {
+        const candidates = buildTmdbSearchCandidates(
+          "King trailer to release today: What to expect from Shah Rukh Khan, Suhana Khan's big reveal - Moneycontrol"
+        );
+        const picked = pickBestTmdbMovieOrTvBackdrop(
+          [
+            { title: 'The Lion King', release_date: '1994-06-15', backdrop_path: '/lion.jpg', popularity: 25 },
+            { title: 'The Lord of the Rings: The Return of the King', release_date: '2003-12-17', backdrop_path: '/lotr.jpg', popularity: 42 },
+            { title: 'King', release_date: '2026-12-24', backdrop_path: '/mjiDUz5idO9LrJC40JphKmSqjfF.jpg', popularity: 11 },
+          ],
+          candidates[0] || 'King'
+        );
+        return {
+          passed: candidates[0] === 'King' && picked === 'https://image.tmdb.org/t/p/w1280/mjiDUz5idO9LrJC40JphKmSqjfF.jpg',
+          actual: `candidate0=${candidates[0]}, picked=${picked}`,
+          details: 'Eliminates cropped actor portrait headshots and classic movie mismatches.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'Q2',
+      'News & Poster Quality',
+      'Clickbait aggregator filter rejects spammy 2000-crore Howl.Link headlines',
+      'Blocks Howl.Link 2000-Crore Tsunami spam while allowing Moneycontrol King trailer news',
+      () => {
+        const spamAllowed = isCredibleEntertainmentHeadline(
+          "Shah Rukh Khan's 'King' Trailer First Review Is Here: Is Bollywood Ready for a 2000-Crore Tsunami? - Howl.Link"
+        );
+        const realAllowed = isCredibleEntertainmentHeadline(
+          "King trailer to release today: What to expect from Shah Rukh Khan, Suhana Khan's big reveal - Moneycontrol"
+        );
+        return {
+          passed: !spamAllowed && realAllowed,
+          actual: `spamAllowed=${spamAllowed}, realAllowed=${realAllowed}`,
+          details: 'Prevents low-credibility clickbait RSS blogs from polluting channel drafts.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'Q3',
+      'News & Poster Quality',
+      'Anti-Hallucination Guard stops fake "Review / abhi aaya / 2000-crore" on pre-release news',
+      'Corrects mismatched headline/caption back to honest pre-release source facts',
+      () => {
+        const checked = enforceHeadlineAndCaptionTruth({
+          signalTitle: "King trailer to release today: What to expect from Shah Rukh Khan, Suhana Khan's big reveal - Moneycontrol",
+          signalSummary: 'King trailer releasing today.',
+          hypeStage: 'pre_hype',
+          headline: "Shah Rukh Khan 'King' Trailer Review",
+          caption: "Shah Rukh Khan ka 'King' trailer abhi aaya hai aur fans uski 2000-crore tsunami ki baat kar rahe hain.",
+        });
+        return {
+          passed: !/review/i.test(checked.headline) && !/2000-crore/i.test(checked.caption) && !/abhi aaya/i.test(checked.caption),
+          actual: `headline="${checked.headline}" | caption="${checked.caption}"`,
+          details: 'Ensures channel captions never contradict the linked source article.',
+        };
+      }
+    )
+  );
+
+  // ==================== DIMENSION 11: LIVE WORKSPACE STATE AUDIT (IF PROVIDED) ====================
   if (liveState) {
     scenarios.push(
       runScenario(

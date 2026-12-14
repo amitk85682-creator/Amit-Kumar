@@ -363,6 +363,11 @@ Pick EXACTLY ONE tool from these 5 actions:
 4. "CROSS_PROMO_GROUP_TO_CHANNEL" — ONLY if the Group has been active, bridge daily cap still has room, and we haven't promoted the channel in the group recently.
 5. "DO_NOTHING_WAIT" — Smart human restraint! Choose this during dead late-night hours (00:30-07:30 IST), or if we already posted very recently, or if nothing feels exciting enough right now.
 
+STRICT FACTUALITY & ZERO HALLUCINATION RULES:
+- Stick STRICTLY to the facts in the chosen signal's title and summary.
+- If the signal says "to release today", "releasing today", "what to expect", or is tagged pre_hype, NEVER say "abhi aaya hai", "out now", or "Review" — write about the upcoming drop / what fans expect today.
+- NEVER invent box-office figures (like "2000-crore", "500 crore") unless that exact figure is explicitly stated in the signal text.
+
 STRICT WRITING STYLE (REAL HUMAN INDIAN CHANNEL ADMIN — ZERO BOT SLOP):
 - reasoningHinglish: 1-2 short natural plain-Hinglish sentences explaining HOW & WHY you decided (e.g. "Group mein aaj thriller ki baat chal rahi thi aur subah news post ho chuki hai, isliye DB se Maharaja spotlight choose kiya").
 - caption:
@@ -397,6 +402,48 @@ interface BrainDecisionPayload {
   caption?: string;
   pollQuestion?: string;
   pollOptions?: string[];
+}
+
+export function enforceHeadlineAndCaptionTruth(params: {
+  signalTitle: string;
+  signalSummary: string;
+  hypeStage: string;
+  headline: string;
+  caption: string;
+}): { headline: string; caption: string } {
+  const sourceBlob = `${params.signalTitle} ${params.signalSummary}`.toLowerCase();
+  const isPreReleaseSource =
+    params.hypeStage === 'pre_hype' ||
+    /\b(to release today|releasing today|what to expect|ahead of|set to drop|upcoming|coming today|aane wala)\b/i.test(
+      sourceBlob
+    );
+
+  let headline = params.headline.trim();
+  let caption = params.caption.trim();
+
+  // Strip outlet suffix if falling back to signal title
+  const cleanSourceHeadline = params.signalTitle.replace(/\s[-|–—]\s[^-|–—]{2,50}$/, '').trim();
+
+  if (isPreReleaseSource) {
+    if (/\b(review|out now|just dropped)\b/i.test(headline)) {
+      headline = cleanSourceHeadline.slice(0, 72);
+    }
+    if (/\b(abhi aaya hai|aa gaya hai|out now|review dekh ke)\b/i.test(caption)) {
+      caption = `${cleanSourceHeadline} — aaj official drop aane wala hai, fans kaafi excited hain. Poora update neeche link par padh sakte ho.`;
+    }
+  }
+
+  // Block hallucinated crore/million figures not present in the source headline/summary
+  const inventedCroreMatches = caption.match(/\b\d[\d,.-]*\s*(?:crore|cr)\b/gi) || [];
+  for (const m of inventedCroreMatches) {
+    const num = m.match(/\d[\d,.-]*/)?.[0] || '';
+    if (num && !sourceBlob.includes(num.toLowerCase())) {
+      caption = `${cleanSourceHeadline}. Latest entertainment desk update neeche link par check kar sakte ho.`;
+      break;
+    }
+  }
+
+  return { headline: headline.slice(0, 72), caption };
 }
 
 export async function runExecutiveBrainCycle(params: {
@@ -704,9 +751,16 @@ export async function runExecutiveBrainCycle(params: {
           sourceUrl: chosenSignal.url,
           existingUrl: chosenSignal.backdropUrl,
         });
-        const shortCap =
+        const rawShortCap =
           cleanShortCaption(String(rawDecision.caption || '')) ||
-          `${chosenSignal.title} ka official update aa gaya hai. Fans ka reaction dekh ke lag raha hai is baar buzz genuinely solid hai, poora update neeche button se dekh sakte ho.`;
+          `${chosenSignal.title} ka latest update aa gaya hai, poori detail neeche link par dekh sakte ho.`;
+        const verifiedText = enforceHeadlineAndCaptionTruth({
+          signalTitle: chosenSignal.title,
+          signalSummary: chosenSignal.summary,
+          hypeStage: chosenSignal.hypeStage,
+          headline: String(rawDecision.headline || chosenSignal.title),
+          caption: rawShortCap,
+        });
         const pQ = humanizePollQuestion(String(rawDecision.pollQuestion || ''));
         const pOpts = humanizePollOptions(rawDecision.pollOptions);
 
@@ -721,9 +775,9 @@ export async function runExecutiveBrainCycle(params: {
           isVerifiedLive: true,
           hypeStage: chosenSignal.hypeStage,
           kicker: String(rawDecision.kicker || 'CINEMA UPDATE').toUpperCase().slice(0, 22),
-          headline: String(rawDecision.headline || chosenSignal.title).slice(0, 72),
+          headline: verifiedText.headline,
           subline: String(rawDecision.subline || 'Fresh Cinema Desk').slice(0, 60),
-          caption: shortCap,
+          caption: verifiedText.caption,
           captionParseMode: 'HTML',
           pollQuestion: pOpts.length >= 2 ? pQ : '',
           pollOptions: pOpts.length >= 2 ? pOpts : [],

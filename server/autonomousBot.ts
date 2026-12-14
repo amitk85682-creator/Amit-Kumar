@@ -21,12 +21,14 @@ import {
 import { lookupRichMovieInFlimfyBoxDb } from './dostGrounding.ts';
 import {
   buildPreferenceGuidanceForDraft,
+  checkAutopilotHardGuard,
   getRecentMovieRecs7d,
   getTodayIstDate,
   getTopMissingMovies,
   isTopicInMemory7d,
   normalizeEditorialMemory,
   rankSignalsByPreference,
+  recordAutopilotChannelPost,
   recordBossFeedback,
   recordGroupChatter24h,
   recordGroupConversationTurn,
@@ -643,12 +645,24 @@ export async function runAutonomousScoutAndDispatch(params: {
     state.queue = [draft, ...state.queue].slice(0, 30);
 
     if (state.mode === 'autopilot') {
+      const guard = checkAutopilotHardGuard(state);
+      if (!guard.allowed) {
+        await tgJson(params.token, 'sendMessage', {
+          chat_id: params.adminId,
+          text: `🛡️ Autopilot Hard Lock: ${guard.reason}\nDraft saved in Approval queue instead.`,
+        });
+        saveWorkspace(state);
+        return { ok: true, action: 'sent_approval_pm', summary: guard.reason || 'Autopilot hard lock active.' };
+      }
       const pub = await publishDraftAutonomousToChannel({
         token: params.token,
         state,
         draft,
         backdropUrl: resolvedBackdrop,
       });
+      if (pub.delivered) {
+        state.autopilotGuard = recordAutopilotChannelPost(state);
+      }
       state.queue[0] = draft;
       saveWorkspace(state);
 

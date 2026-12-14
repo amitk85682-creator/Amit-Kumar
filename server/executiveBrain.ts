@@ -18,16 +18,23 @@ import {
 } from './dostGrounding.ts';
 import {
   buildMemoryContextBrief,
+  checkAutopilotHardGuard,
+  enforceHeadlineAndCaptionTruth,
   getTodayIstDate,
   getTopMissingMovies,
   isTopicInMemory7d,
   maybeSendGroupBridgeTeaser,
   pruneGroupChatter24h,
   rankSignalsByPreference,
+  recordAutopilotChannelPost,
   recordMemory7d,
   upsertActiveEvent,
 } from './memoryBridge.ts';
-import { resolveVisualBackdropForTopic, runLiveScout } from './scout.ts';
+import {
+  inspectImageBufferDimensions,
+  resolveVisualBackdropForTopic,
+  runLiveScout,
+} from './scout.ts';
 import { loadDraftPosterPng, loadWorkspace, saveWorkspace } from './store.ts';
 import type {
   BrainActionType,
@@ -217,7 +224,10 @@ function isPublicHttpsPosterUrl(url: string | undefined): boolean {
   }
 }
 
-async function fetchSafePosterBuffer(url: string | undefined): Promise<{ buffer: Buffer; mime: string; ext: string } | null> {
+async function fetchSafePosterBuffer(
+  url: string | undefined,
+  allowPortrait = false
+): Promise<{ buffer: Buffer; mime: string; ext: string } | null> {
   if (!isPublicHttpsPosterUrl(url)) return null;
   try {
     const res = await fetch(url!, {
@@ -227,10 +237,17 @@ async function fetchSafePosterBuffer(url: string | undefined): Promise<{ buffer:
     if (!res.ok) return null;
     const arr = await res.arrayBuffer();
     if (arr.byteLength < 800 || arr.byteLength > 8 * 1024 * 1024) return null;
+    const buffer = Buffer.from(arr);
+    if (!allowPortrait) {
+      const dims = inspectImageBufferDimensions(buffer);
+      if (dims && (!dims.isLandscapeOrSquare || dims.width < 320)) {
+        return null;
+      }
+    }
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     const isPng = ct.includes('png');
     return {
-      buffer: Buffer.from(arr),
+      buffer,
       mime: isPng ? 'image/png' : 'image/jpeg',
       ext: isPng ? 'png' : 'jpg',
     };
@@ -245,6 +262,7 @@ async function tgSendPhotoOrText(params: {
   caption: string;
   draftId?: string;
   imageUrl?: string;
+  allowPortrait?: boolean;
   parseMode?: 'HTML';
   replyMarkup?: Record<string, unknown>;
 }): Promise<{ ok: boolean; messageId?: number; description?: string }> {
@@ -270,7 +288,7 @@ async function tgSendPhotoOrText(params: {
   }
 
   if (params.imageUrl) {
-    const fetched = await fetchSafePosterBuffer(params.imageUrl);
+    const fetched = await fetchSafePosterBuffer(params.imageUrl, Boolean(params.allowPortrait));
     if (fetched) {
       const form = new FormData();
       form.append('chat_id', params.chatId);
@@ -404,48 +422,6 @@ interface BrainDecisionPayload {
   pollOptions?: string[];
 }
 
-export function enforceHeadlineAndCaptionTruth(params: {
-  signalTitle: string;
-  signalSummary: string;
-  hypeStage: string;
-  headline: string;
-  caption: string;
-}): { headline: string; caption: string } {
-  const sourceBlob = `${params.signalTitle} ${params.signalSummary}`.toLowerCase();
-  const isPreReleaseSource =
-    params.hypeStage === 'pre_hype' ||
-    /\b(to release today|releasing today|what to expect|ahead of|set to drop|upcoming|coming today|aane wala)\b/i.test(
-      sourceBlob
-    );
-
-  let headline = params.headline.trim();
-  let caption = params.caption.trim();
-
-  // Strip outlet suffix if falling back to signal title
-  const cleanSourceHeadline = params.signalTitle.replace(/\s[-|–—]\s[^-|–—]{2,50}$/, '').trim();
-
-  if (isPreReleaseSource) {
-    if (/\b(review|out now|just dropped)\b/i.test(headline)) {
-      headline = cleanSourceHeadline.slice(0, 72);
-    }
-    if (/\b(abhi aaya hai|aa gaya hai|out now|review dekh ke)\b/i.test(caption)) {
-      caption = `${cleanSourceHeadline} — aaj official drop aane wala hai, fans kaafi excited hain. Poora update neeche link par padh sakte ho.`;
-    }
-  }
-
-  // Block hallucinated crore/million figures not present in the source headline/summary
-  const inventedCroreMatches = caption.match(/\b\d[\d,.-]*\s*(?:crore|cr)\b/gi) || [];
-  for (const m of inventedCroreMatches) {
-    const num = m.match(/\d[\d,.-]*/)?.[0] || '';
-    if (num && !sourceBlob.includes(num.toLowerCase())) {
-      caption = `${cleanSourceHeadline}. Latest entertainment desk update neeche link par check kar sakte ho.`;
-      break;
-    }
-  }
-
-  return { headline: headline.slice(0, 72), caption };
-}
-
 export async function runExecutiveBrainCycle(params: {
   trigger: 'auto_2h' | 'manual_dashboard' | 'admin_pm_command';
   forceFreshScout?: boolean;
@@ -464,6 +440,35 @@ export async function runExecutiveBrainCycle(params: {
   try {
     const state = loadWorkspace();
     const ist = getIstContextNow();
+
+    // Hard deterministic Autopilot gate: quiet hours (00:30-07:30 IST), daily cap (4/day), 90-min cooldown
+    if (params.trigger === 'auto_2h' && state.mode === 'autopilot') {
+      const guard = checkAutopilotHardGuard(state);
+      if (!guard.allowed) {
+        const log: BrainDecisionLog = {
+          id: `brain_${crypto.randomBytes(4).toString('hex')}`,
+          decidedAt: new Date().toISOString(),
+          istClockLabel: ist.istClockLabel,
+          action: 'DO_NOTHING_WAIT',
+          reasoningHinglish: guard.reason || 'Autopilot hard safety lock active.',
+          executionOutcome: 'waited',
+          outcomeDetail: guard.reason || 'Autopilot hard lock (0 AI calls).',
+          engineUsed: 'Hard Safety Guard (0 AI tokens)',
+          observedSummary: {
+            groupMessages24h: (state.recentGroupChatter24h || []).length,
+            latestDbMoviesCount: 0,
+            freshSignalsCount: 0,
+            memory7dCount: state.memory7d.length,
+            festivalOrWeekend: ist.dayPart,
+          },
+          trigger: params.trigger,
+        };
+        state.lastBrainCycleAt = log.decidedAt;
+        state.brainLogs = [log, ...(state.brainLogs || [])].slice(0, 30);
+        saveWorkspace(state);
+        return { ok: true, log, state };
+      }
+    }
 
     // ==================== 1. OBSERVE ====================
     // a) Live Scout signals (refresh if forced, empty, or > 25 mins old)
@@ -844,6 +849,7 @@ export async function runExecutiveBrainCycle(params: {
             caption: channelCaption,
             draftId: isDbSpotlight ? undefined : draft.id,
             imageUrl,
+            allowPortrait: isDbSpotlight,
             parseMode: 'HTML',
             replyMarkup,
           });
@@ -895,6 +901,7 @@ export async function runExecutiveBrainCycle(params: {
           draft.publishedAt = new Date().toISOString();
           draft.telegramDelivered = true;
           draft.telegramPhotoMessageId = chRes.messageId ?? grpRes.messageId;
+          state.autopilotGuard = recordAutopilotChannelPost(state);
 
           state.memory7d = recordMemory7d(state.memory7d, {
             kind:
@@ -940,6 +947,7 @@ export async function runExecutiveBrainCycle(params: {
             caption: draft.caption,
             draftId: undefined,
             imageUrl,
+            allowPortrait: true,
             parseMode: 'HTML',
             replyMarkup: {
               inline_keyboard: [

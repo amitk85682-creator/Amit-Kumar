@@ -9,8 +9,10 @@ const GOOGLE_NEWS_QUERIES: Array<{ category: SignalCategory; query: string }> = 
 ];
 
 const YOUTUBE_CHANNELS: Array<{ name: string; id: string }> = [
-  { name: 'Marvel Entertainment', id: 'UCvC4D8onUfXzvjTOM-dBfEA' },
+  { name: 'Red Chillies Entertainment', id: 'UCjJKg01HAP01xCLVhDmnLhw' },
   { name: 'Yash Raj Films', id: 'UCbTLwN10NoCU4WDzLf1JMOA' },
+  { name: 'T-Series', id: 'UCq-Fj5jknLsUf-MWSy4_brA' },
+  { name: 'Marvel Entertainment', id: 'UCvC4D8onUfXzvjTOM-dBfEA' },
   { name: 'Netflix India', id: 'UCZSNzBgFub_WWil6TOTYwAg' },
   { name: 'Sony Pictures India', id: 'UCd1fG61K6mR1A33s2V15L2A' },
 ];
@@ -67,16 +69,32 @@ function detectHype(text: string): { isHypeEvent: boolean; hypeStage: HypeStage 
   return { isHypeEvent: hasHypeKeyword, hypeStage: 'standard' };
 }
 
-const CLICKBAIT_TITLE_RE = /\b(2000-crore|1000-crore tsunami|will blow your mind|you won't believe)\b/i;
-const UNTRUSTED_OUTLET_RE = /\b(howl\.link|bit\.ly|tinyurl)\b/i;
+const CLICKBAIT_TITLE_RE = /\b(2000-crore|1000-crore tsunami|will blow your mind|you won't believe|shocking truth|breaks the internet)\b/i;
+const UNTRUSTED_OUTLET_RE = /\b(howl\.link|trendkia|bit\.ly|tinyurl|bollywoodtadka)\b/i;
+const TRUSTED_NEWS_OUTLETS = [
+  'india today', 'india tv', 'ndtv', 'ndtv profit', 'hindustan times', 'times of india',
+  'the times of india', 'indian express', 'the indian express', 'moneycontrol', 'pinkvilla',
+  'bollywood hungama', 'koimoi', 'filmibeat', 'news18', 'variety', 'deadline',
+  'the hollywood reporter', 'hollywood reporter', 'ign', 'collider', 'mint', 'livemint',
+  'economic times', 'the economic times', 'times now', 'mid-day', 'deccan chronicle',
+  'ani', 'pti', 'firstpost', 'ottplay', 'mensxp', 'scroll.in', 'the hindu', 'wion', 'khaleej times',
+];
 
 export function isCredibleEntertainmentHeadline(rawTitle: string): boolean {
   const clean = String(rawTitle || '').trim();
   if (!clean || clean.length < 16) return false;
   if (CLICKBAIT_TITLE_RE.test(clean)) return false;
-  const outletPart = clean.match(/\s[-|–—]\s([^|–—-]{2,50})$/)?.[1] || '';
-  if (outletPart && UNTRUSTED_OUTLET_RE.test(outletPart)) return false;
-  return true;
+  const outletPart = (clean.match(/\s[-|–—]\s([^|–—-]{2,60})$/)?.[1] || '').trim().toLowerCase();
+  if (!outletPart) return false;
+  if (UNTRUSTED_OUTLET_RE.test(outletPart)) return false;
+  return TRUSTED_NEWS_OUTLETS.some((trusted) => outletPart === trusted || outletPart.includes(trusted));
+}
+
+export function isFreshNewsTimestamp(pubRaw: string, maxAgeHours = 48): boolean {
+  if (!pubRaw) return true;
+  const ts = new Date(pubRaw).getTime();
+  if (Number.isNaN(ts)) return true;
+  return Date.now() - ts <= maxAgeHours * 60 * 60 * 1000;
 }
 
 function cleanGoogleNewsDescription(descRaw: string, title: string): string {
@@ -178,6 +196,7 @@ async function fetchGoogleNews(): Promise<ScoutSignal[]> {
         const cleanLink = linkRaw.trim();
         if (!title || !cleanLink.startsWith('https://')) continue;
         if (!isCredibleEntertainmentHeadline(title)) continue;
+        if (!isFreshNewsTimestamp(pubRaw, 48)) continue;
         const { isHypeEvent, hypeStage } = detectHype(title);
         results.push({
           id: makeId('gnews', title),
@@ -615,11 +634,17 @@ export async function resolveVisualBackdropForTopic(params: {
       );
       if (!sumRes.ok) continue;
       const sumData = (await sumRes.json()) as {
-        originalimage?: { source?: string };
-        thumbnail?: { source?: string };
+        description?: string;
+        originalimage?: { source?: string; width?: number; height?: number };
+        thumbnail?: { source?: string; width?: number; height?: number };
       };
-      const wikiImg = sumData.originalimage?.source || sumData.thumbnail?.source;
-      if (wikiImg && wikiImg.startsWith('https://') && !/\.svg(\?|$)/i.test(wikiImg)) {
+      const isFilmPage = /(film|movie|cinema|television series|web series|anime)/i.test(sumData.description || '');
+      if (!isFilmPage) continue;
+      const imgObj = sumData.originalimage?.source ? sumData.originalimage : sumData.thumbnail;
+      const wikiImg = imgObj?.source;
+      const dimsOk =
+        !imgObj?.width || !imgObj?.height || imgObj.width >= imgObj.height * 0.85;
+      if (dimsOk && wikiImg && wikiImg.startsWith('https://') && !/\.svg(\?|$)/i.test(wikiImg)) {
         return wikiImg;
       }
     } catch {
@@ -627,5 +652,51 @@ export async function resolveVisualBackdropForTopic(params: {
     }
   }
   return undefined;
+}
+
+export function inspectImageBufferDimensions(
+  buffer: Buffer
+): { width: number; height: number; isLandscapeOrSquare: boolean } | null {
+  if (!buffer || buffer.length < 24) return null;
+
+  // PNG IHDR header: 89 50 4E 47 ... width @ 16..19, height @ 20..23 (big-endian)
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer.length >= 24
+  ) {
+    const width = buffer.readUInt32BE(16);
+    const height = buffer.readUInt32BE(20);
+    if (width > 0 && height > 0) {
+      return { width, height, isLandscapeOrSquare: width / height >= 0.85 };
+    }
+  }
+
+  // JPEG SOF0 (0xC0) / SOF2 (0xC2) markers
+  if (buffer[0] === 0xff && buffer[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buffer.length) {
+      if (buffer[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buffer[offset + 1];
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+        const height = buffer.readUInt16BE(offset + 5);
+        const width = buffer.readUInt16BE(offset + 7);
+        if (width > 0 && height > 0) {
+          return { width, height, isLandscapeOrSquare: width / height >= 0.85 };
+        }
+      }
+      const segLen = buffer.readUInt16BE(offset + 2);
+      if (segLen < 2) break;
+      offset += 2 + segLen;
+    }
+  }
+
+  return null;
 }
 

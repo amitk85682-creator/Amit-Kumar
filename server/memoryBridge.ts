@@ -17,6 +17,8 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const TWO_DAYS_MS = 48 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const BRIDGE_COOLDOWN_MS = 3 * 60 * 60 * 1000; // Min 3h gap between two group teasers so it never feels spammy
+const AUTOPILOT_MAX_POSTS_PER_DAY = 4;
+const AUTOPILOT_MIN_COOLDOWN_MS = 90 * 60 * 1000;
 const SAFE_HANDLE_RE = /^[A-Za-z0-9_]{4,32}$/;
 
 const MEMORY_STOPWORDS = new Set([
@@ -748,6 +750,150 @@ export function buildMemoryContextBrief(state: WorkspaceState): string {
   }
 
   return lines.join('\n');
+}
+
+export function enforceHeadlineAndCaptionTruth(params: {
+  signalTitle: string;
+  signalSummary?: string;
+  hypeStage: string;
+  headline: string;
+  caption: string;
+}): { headline: string; caption: string } {
+  const sourceBlob = `${params.signalTitle} ${params.signalSummary || ''}`.toLowerCase();
+  const isPreReleaseSource =
+    params.hypeStage === 'pre_hype' ||
+    /\b(to release today|releasing today|what to expect|ahead of|set to drop|upcoming|coming today|aane wala|slated)\b/i.test(
+      sourceBlob
+    );
+
+  const cleanSourceHeadline = params.signalTitle.replace(/\s[-|–—]\s[^-|–—]{2,60}$/, '').trim();
+  let headline = String(params.headline || cleanSourceHeadline).trim();
+  let caption = String(params.caption || '').trim();
+
+  // 1. Entity grounding: generated headline+caption must reference core topic tokens from source
+  const sourceTokens = extractMemoryTokens(cleanSourceHeadline);
+  const generatedTokens = new Set(extractMemoryTokens(`${headline} ${caption}`));
+  if (sourceTokens.length >= 2 && !sourceTokens.some((t) => generatedTokens.has(t))) {
+    headline = cleanSourceHeadline.slice(0, 72);
+    caption = `${cleanSourceHeadline}. Latest verified update neeche link par padh sakte ho.`;
+  }
+
+  // 2. Stage integrity: pre-release sources cannot be rewritten as "out now / review"
+  if (isPreReleaseSource) {
+    if (/\b(review|out now|just dropped)\b/i.test(headline)) {
+      headline = cleanSourceHeadline.slice(0, 72);
+    }
+    if (/\b(abhi aaya hai|aa gaya hai|out now|just dropped|review dekh ke|watch now)\b/i.test(caption)) {
+      caption = `${cleanSourceHeadline} — aaj official drop aane wala hai, fans kaafi excited hain. Poora update neeche link par padh sakte ho.`;
+    }
+  }
+
+  // 3. Numeric grounding: block invented box-office / percentage figures not present in source
+  const inventedNumMatches = caption.match(/\b\d[\d,.-]*\s*(?:crore|cr|million|billion|lakh|%)\b/gi) || [];
+  for (const m of inventedNumMatches) {
+    const num = m.match(/\d[\d,.-]*/)?.[0] || '';
+    if (num && !sourceBlob.includes(num.toLowerCase())) {
+      caption = `${cleanSourceHeadline}. Latest verified entertainment update neeche link par check kar sakte ho.`;
+      break;
+    }
+  }
+
+  return { headline: headline.slice(0, 72), caption };
+}
+
+export function enforceMovieDostSafety(params: {
+  reply: string;
+  specificTitleMissingInCatalog: boolean;
+}): string {
+  let clean = String(params.reply || '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\b(t\.me|telegram\.me)\/\S+/gi, '')
+    .replace(/\b(as an ai|as a language model|i am an ai)\b[^.!\n]*/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (
+    params.specificTitleMissingInCatalog &&
+    /\b(available hai|download kar|neeche button|flimfybox pe hai|link neeche)\b/i.test(clean)
+  ) {
+    return 'bhai ye abhi FlimfyBox pe nahi hai, main boss ko note kara deta hoon';
+  }
+  return clean || 'bhai abhi ispe koi pakka update nahi mila, thodi der mein dekhte hain';
+}
+
+export function checkAutopilotHardGuard(
+  state: WorkspaceState,
+  nowOverride?: Date
+): { allowed: boolean; reason?: string; dateIst: string } {
+  const now = nowOverride || new Date();
+  const dateIst = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const hh = Number(parts.find((p) => p.type === 'hour')?.value || '0');
+  const mm = Number(parts.find((p) => p.type === 'minute')?.value || '0');
+  const minutesOfDay = hh * 60 + mm;
+
+  // Hard Quiet Hours: 00:30 - 07:30 IST
+  if (minutesOfDay >= 30 && minutesOfDay < 450) {
+    return {
+      allowed: false,
+      dateIst,
+      reason: 'Hard quiet-hours lock active (00:30-07:30 IST).',
+    };
+  }
+
+  const guard = state.autopilotGuard;
+  const postsToday = guard && guard.dateIst === dateIst ? guard.postsTodayCount : 0;
+  if (postsToday >= AUTOPILOT_MAX_POSTS_PER_DAY) {
+    return {
+      allowed: false,
+      dateIst,
+      reason: `Autopilot daily cap reached (${postsToday}/${AUTOPILOT_MAX_POSTS_PER_DAY} IST).`,
+    };
+  }
+
+  if (guard?.lastPostAt) {
+    const elapsed = now.getTime() - new Date(guard.lastPostAt).getTime();
+    if (!Number.isNaN(elapsed) && elapsed >= 0 && elapsed < AUTOPILOT_MIN_COOLDOWN_MS) {
+      const minsLeft = Math.ceil((AUTOPILOT_MIN_COOLDOWN_MS - elapsed) / 60000);
+      return {
+        allowed: false,
+        dateIst,
+        reason: `Autopilot 90-min anti-spam cooldown active (${minsLeft}m remaining).`,
+      };
+    }
+  }
+
+  return { allowed: true, dateIst };
+}
+
+export function recordAutopilotChannelPost(
+  state: WorkspaceState,
+  nowOverride?: Date
+): NonNullable<WorkspaceState['autopilotGuard']> {
+  const now = nowOverride || new Date();
+  const dateIst = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+  const prev = state.autopilotGuard;
+  const prevCount = prev && prev.dateIst === dateIst ? prev.postsTodayCount : 0;
+  return {
+    dateIst,
+    postsTodayCount: prevCount + 1,
+    lastPostAt: now.toISOString(),
+  };
 }
 
 export function createDefaultGroupBridge(channelHandle?: string): GroupBridgeConfig {

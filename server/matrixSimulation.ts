@@ -18,12 +18,16 @@ import {
   buildCasualGroupTeaser,
   buildMemoryContextBrief,
   buildPreferenceGuidanceForDraft,
+  checkAutopilotHardGuard,
   createDefaultEditorialMemory,
+  enforceHeadlineAndCaptionTruth,
+  enforceMovieDostSafety,
   isTopicInMemory7d,
   normalizeGroupBridge,
   pruneActiveEvents,
   pruneGroupConversationLog,
   rankSignalsByPreference,
+  recordAutopilotChannelPost,
   recordBossFeedback,
   recordGroupConversationTurn,
   recordGroupMemberInteraction,
@@ -31,11 +35,12 @@ import {
   scoreSignalByPreference,
   upsertActiveEvent,
 } from './memoryBridge.ts';
-import { enforceHeadlineAndCaptionTruth } from './executiveBrain.ts';
 import {
   buildTmdbSearchCandidates,
   getFestivalSignals,
+  inspectImageBufferDimensions,
   isCredibleEntertainmentHeadline,
+  isFreshNewsTimestamp,
   pickBestTmdbMovieOrTvBackdrop,
 } from './scout.ts';
 
@@ -874,7 +879,165 @@ export function runMatrixSimulation(liveState?: WorkspaceState): MatrixSimulatio
     )
   );
 
-  // ==================== DIMENSION 11: LIVE WORKSPACE STATE AUDIT (IF PROVIDED) ====================
+  // ==================== DIMENSION 11: MILITARY-GRADE ADVERSARIAL & HARD GATES ====================
+  scenarios.push(
+    runScenario(
+      'A1',
+      'Military Hard Gates',
+      'Trusted News Allowlist blocks unknown SEO blogs & accepts credible outlets',
+      'Blocks Howl.Link, TrendKia, unknown blogs; accepts India Today, NDTV, Moneycontrol, Variety',
+      () => {
+        const b1 = isCredibleEntertainmentHeadline("Aryan Khan Cameo Rumors — TrendKia - Howl.Link");
+        const b2 = isCredibleEntertainmentHeadline("Random Movie Scoop - UnknownSpamBlog.xyz");
+        const b3 = isCredibleEntertainmentHeadline("No Outlet Suffix At All Here Today");
+        const g1 = isCredibleEntertainmentHeadline("King trailer set for December 14 release - India Today");
+        const g2 = isCredibleEntertainmentHeadline("King trailer to release today: What to expect - Moneycontrol");
+        const g3 = isCredibleEntertainmentHeadline("Avengers Doomsday breaks teaser records - Variety");
+        return {
+          passed: !b1 && !b2 && !b3 && g1 && g2 && g3,
+          actual: `blocked=${!b1 && !b2 && !b3}, allowed=${g1 && g2 && g3}`,
+          details: 'Strict outlet allowlist prevents low-trust blogs from entering Scout.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'A2',
+      'Military Hard Gates',
+      'Stale News Rejection (> 48h old RSS articles blocked)',
+      'Rejects 5-day-old article while accepting 2-hour-old article',
+      () => {
+        const freshIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toUTCString();
+        const staleIso = new Date(Date.now() - 120 * 60 * 60 * 1000).toUTCString();
+        return {
+          passed: isFreshNewsTimestamp(freshIso, 48) && !isFreshNewsTimestamp(staleIso, 48),
+          actual: `fresh=${isFreshNewsTimestamp(freshIso, 48)}, stale=${isFreshNewsTimestamp(staleIso, 48)}`,
+          details: 'Prevents old news from being presented as breaking updates.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'A3',
+      'Military Hard Gates',
+      'Entity Drift Guard catches AI caption talking about wrong movie',
+      'Replaces off-topic hallucinated movie caption with grounded source headline',
+      () => {
+        const out = enforceHeadlineAndCaptionTruth({
+          signalTitle: 'King trailer to release today - India Today',
+          signalSummary: 'Shah Rukh Khan action film King trailer releasing today.',
+          hypeStage: 'pre_hype',
+          headline: 'Pushpa 3 Box Office Dhamaka',
+          caption: 'Allu Arjun ki Pushpa 3 ne dhoom macha di hai.',
+        });
+        return {
+          passed: out.headline.includes('King') && !out.caption.includes('Pushpa'),
+          actual: `headline="${out.headline}" | caption="${out.caption}"`,
+          details: 'Zero core token overlap triggers deterministic fallback to real source topic.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'A4',
+      'Military Hard Gates',
+      'Binary PNG/JPEG Dimension Guard rejects portrait face crops & passes landscape',
+      'Detects 1280x720 landscape as valid and rejects 400x800 narrow portrait',
+      () => {
+        const makePngHeader = (w: number, h: number) => {
+          const buf = Buffer.alloc(24);
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+          buf.writeUInt32BE(w, 16);
+          buf.writeUInt32BE(h, 20);
+          return buf;
+        };
+        const landscape = inspectImageBufferDimensions(makePngHeader(1280, 720));
+        const portrait = inspectImageBufferDimensions(makePngHeader(400, 800));
+        return {
+          passed: Boolean(landscape?.isLandscapeOrSquare && portrait && !portrait.isLandscapeOrSquare),
+          actual: `landscape=${landscape?.width}x${landscape?.height}(${landscape?.isLandscapeOrSquare}), portrait=${portrait?.width}x${portrait?.height}(${portrait?.isLandscapeOrSquare})`,
+          details: 'Pure binary IHDR/SOF check rejects cropped actor portraits before Telegram upload.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'A5',
+      'Military Hard Gates',
+      'Autopilot Hard Quiet Hours (02:00 IST) & 90m Cooldown + 4/Day Cap Lock',
+      'Blocks 02:00 IST, blocks <90m cooldown, blocks 4/4 daily cap, allows normal daytime slot',
+      () => {
+        const baseState: WorkspaceState = {
+          brandName: 'FlimfyBox',
+          channelHandle: '@FlimfyBoxx',
+          mode: 'autopilot',
+          scoutIntervalHours: 2,
+          competitorHandles: [],
+          schedule: [],
+          dostConfig: { enabled: true, spamFilterEnabled: true, replyProbability: 0.4, banterStyle: 'chill', spoilerGuard: true },
+          groupBridge: normalizeGroupBridge(undefined, 'FlimfyBoxx'),
+          memory7d: [],
+          queue: [],
+          lastSignals: [],
+          lastScoutedAt: null,
+          dailyBrief: null,
+          spamBlockedCount: 0,
+          aiCallsSavedCount: 0,
+        };
+        // 02:00 IST = 20:30 UTC previous day
+        const quietCheck = checkAutopilotHardGuard(baseState, new Date('2026-12-13T20:30:00Z'));
+        // 14:00 IST = 08:30 UTC
+        const noonNow = new Date('2026-12-14T08:30:00Z');
+        const allowDay = checkAutopilotHardGuard(baseState, noonNow);
+        // 30 mins after post -> cooldown block
+        baseState.autopilotGuard = recordAutopilotChannelPost(baseState, new Date(noonNow.getTime() - 30 * 60 * 1000));
+        const cooldownCheck = checkAutopilotHardGuard(baseState, noonNow);
+        // 4 posts today -> daily cap block
+        baseState.autopilotGuard = { dateIst: allowDay.dateIst, postsTodayCount: 4, lastPostAt: new Date(noonNow.getTime() - 120 * 60 * 1000).toISOString() };
+        const capCheck = checkAutopilotHardGuard(baseState, noonNow);
+
+        return {
+          passed: !quietCheck.allowed && allowDay.allowed && !cooldownCheck.allowed && !capCheck.allowed,
+          actual: `quiet=${quietCheck.allowed}, day=${allowDay.allowed}, cooldown=${cooldownCheck.allowed}, cap=${capCheck.allowed}`,
+          details: 'Deterministic locks enforce restraint even if LLM wants to post.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'A6',
+      'Military Hard Gates',
+      'Movie-Dost Safety Guard blocks leaked URLs & fake availability when DB misses',
+      'Strips https:// links and overrides false "download kar le" when title missing in DB',
+      () => {
+        const fakeAvail = enforceMovieDostSafety({
+          reply: 'bhai ye movie available hai https://fake-site.com pe download kar le',
+          specificTitleMissingInCatalog: true,
+        });
+        const leakedUrl = enforceMovieDostSafety({
+          reply: 'check https://evil.example for trailer',
+          specificTitleMissingInCatalog: false,
+        });
+        return {
+          passed: fakeAvail.includes('nahi hai') && !leakedUrl.includes('https://'),
+          actual: `missingOverride="${fakeAvail}" | strippedUrl="${leakedUrl}"`,
+          details: 'Guarantees Movie-Dost never posts fake download claims or raw spam links.',
+        };
+      }
+    )
+  );
+
+  // ==================== DIMENSION 12: LIVE WORKSPACE STATE AUDIT (IF PROVIDED) ====================
   if (liveState) {
     scenarios.push(
       runScenario(
@@ -911,11 +1074,11 @@ export function runMatrixSimulation(liveState?: WorkspaceState): MatrixSimulatio
     dimensionsCovered,
     scenarios,
     possibilitiesSummary: [
-      'Deterministic offline matrix simulates 29 scenarios across Calendar, Stage Transitions, Scope Isolation, Working Memory, Preference Learning, Free Vision Safety, Quota Guard & Bridge Cap at 0 AI cost.',
-      'Free Vision (Groq qwen/qwen3.8-27b primary + Gemini Vision fallback) reads Boss PM images, competitor t.me/s/ posters, YouTube thumbnails & group screenshots safely.',
-      'Weighted Preference Engine (categoryWeights, actionWeights, topicWeights, preferredTone) learns from every Approve/Skip/Rewrite and ranks live Scout signals accordingly.',
-      '0.92 exponential recency decay + [-10, +10] clamping enables natural Taste Recovery without echo-chamber lock-in.',
-      'Pre-Hype -> Post-Release transition allows morning hype + evening official drop without false 7-day memory blocks.',
+      'Deterministic offline matrix simulates 38 scenarios across Calendar, Stage Transitions, Scope Isolation, Working Memory, Preference Learning, Free Vision Safety, News/Poster Quality, and Military Hard Gates at 0 AI cost.',
+      'Strict credible outlet allowlist + 48h freshness cutoff + entity/numeric/stage truth gates block clickbait RSS spam and pre-release hallucinations.',
+      'Binary PNG/JPEG dimension guard + TMDB movie-first search rejects cropped portrait headshots and selects landscape movie backdrops.',
+      'Autopilot hard locks enforce 00:30-07:30 IST quiet hours, max 4 channel posts/day IST, and 90-minute cooldown deterministically before any LLM call.',
+      'Movie-Dost safety guard strips leaked URLs and blocks fake download claims when DB misses.',
     ],
   };
 }

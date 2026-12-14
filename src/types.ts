@@ -251,6 +251,12 @@ export interface MatrixSimulationReport {
   possibilitiesSummary: string[];
 }
 
+export interface AutopilotGuardState {
+  dateIst: string;
+  postsTodayCount: number;
+  lastPostAt: string | null;
+}
+
 export interface WorkspaceState {
   brandName: string;
   channelHandle: string;
@@ -260,6 +266,7 @@ export interface WorkspaceState {
   schedule: ScheduleSlot[];
   dostConfig: DostConfig;
   groupBridge: GroupBridgeConfig;
+  autopilotGuard?: AutopilotGuardState;
   memory7d: MemoryEntry[];
   groupConversationLog?: GroupConversationTurn[];
   activeEvents?: ActiveEventEntry[];

@@ -5,6 +5,7 @@ import type { DraftItem, WorkspaceState } from '../src/types.ts';
 import {
   createDefaultEditorialMemory,
   createDefaultGroupBridge,
+  getTodayIstDate,
   normalizeEditorialMemory,
   normalizeGroupBridge,
   pruneActiveEvents,
@@ -77,6 +78,7 @@ function createInitialState(): WorkspaceState {
       spoilerGuard: true,
     },
     groupBridge: createDefaultGroupBridge('FlimfyBoxx'),
+    autopilotGuard: { dateIst: getTodayIstDate(), postsTodayCount: 0, lastPostAt: null },
     memory7d: [],
     groupConversationLog: [],
     activeEvents: [],
@@ -160,6 +162,25 @@ function normalizeWorkspaceState(raw: Partial<WorkspaceState>): { state: Workspa
   const normalizedBridge = normalizeGroupBridge(parsed.groupBridge, fallbackHandle);
   if (JSON.stringify(parsed.groupBridge) !== JSON.stringify(normalizedBridge)) {
     parsed.groupBridge = normalizedBridge;
+    changed = true;
+  }
+
+  const todayIst = getTodayIstDate();
+  const prevGuard = parsed.autopilotGuard;
+  const normalizedGuard =
+    prevGuard && prevGuard.dateIst === todayIst
+      ? {
+          dateIst: todayIst,
+          postsTodayCount: Math.max(0, Number(prevGuard.postsTodayCount) || 0),
+          lastPostAt: prevGuard.lastPostAt || null,
+        }
+      : {
+          dateIst: todayIst,
+          postsTodayCount: 0,
+          lastPostAt: prevGuard?.lastPostAt || null,
+        };
+  if (JSON.stringify(parsed.autopilotGuard) !== JSON.stringify(normalizedGuard)) {
+    parsed.autopilotGuard = normalizedGuard;
     changed = true;
   }
 
@@ -288,6 +309,7 @@ function buildPgStatePayload(state: WorkspaceState): WorkspaceState {
     ...state,
     lastSignals: (state.lastSignals || []).slice(0, 35),
     queue: (state.queue || []).slice(0, 30),
+    autopilotGuard: state.autopilotGuard,
     memory7d: pruneMemory7d(state.memory7d),
     groupConversationLog: pruneGroupConversationLog(state.groupConversationLog),
     activeEvents: pruneActiveEvents(state.activeEvents),

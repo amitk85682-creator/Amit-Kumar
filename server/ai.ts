@@ -12,6 +12,7 @@ import {
   humanizeTelegramReply,
   isRawMovieSearchQuery,
 } from './dostGrounding.ts';
+import { enforceHeadlineAndCaptionTruth, enforceMovieDostSafety } from './memoryBridge.ts';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -523,11 +524,20 @@ export async function generateCreativeDraft(params: {
     const theme = (['hype', 'festival', 'premiere', 'ott'].includes(String(parsed.posterTheme))
       ? parsed.posterTheme
       : 'hype') as PosterTheme;
+    const rawHeadline = String(parsed.headline || params.topicTitle).replace(/\s*[—–]\s*/g, ' ').trim().slice(0, 56);
+    const rawCaption = humanizeChannelCaption(String(parsed.caption || ''));
+    const verified = enforceHeadlineAndCaptionTruth({
+      signalTitle: params.topicTitle,
+      signalSummary: params.contextSummary,
+      hypeStage: params.hypeStage,
+      headline: rawHeadline,
+      caption: rawCaption,
+    });
     return {
       kicker: String(parsed.kicker || 'NEW UPDATE').replace(/\p{Extended_Pictographic}/gu, '').trim().slice(0, 24),
-      headline: String(parsed.headline || params.topicTitle).replace(/\s*[—–]\s*/g, ' ').trim().slice(0, 56),
+      headline: verified.headline.slice(0, 56),
       subline: String(parsed.subline || `Join ${params.channelHandle}`).trim().slice(0, 64),
-      caption: humanizeChannelCaption(String(parsed.caption || '')),
+      caption: verified.caption,
       pollQuestion: humanizePollQuestion(String(parsed.pollQuestion || '')),
       pollOptions: humanizePollOptions(parsed.pollOptions),
       posterTheme: theme,
@@ -819,7 +829,11 @@ Write ONLY the raw 1-2 line casual Hinglish Telegram reply (max 30 words, no mar
     rawReply = text;
   }
 
-  const finalReply = humanizeTelegramReply(rawReply, params.authorName);
+  const rawHumanReply = humanizeTelegramReply(rawReply, params.authorName);
+  const finalReply = enforceMovieDostSafety({
+    reply: rawHumanReply,
+    specificTitleMissingInCatalog: grounding.specificTitleMissingInCatalog,
+  });
   const downloadButtons = buildDownloadButtonsForReply({
     replyText: finalReply,
     userMessage: params.message,

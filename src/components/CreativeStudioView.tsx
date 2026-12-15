@@ -190,28 +190,30 @@ export function CreativeStudioView({
           engineUsed: string;
         };
       };
-      if (!res.ok || !data.draft) {
+      if (!res.ok || (!data.agentReply && !data.draft)) {
         setStatusMsg({ kind: 'error', text: data.error || 'Creative Agent failed to respond.' });
         return;
       }
 
-      setActiveMode('custom');
-      if (!data.keepCustomPoster) {
-        setKicker(data.draft.kicker);
-        setHeadline(data.draft.headline);
-        setSubline(data.draft.subline);
-        setCaption(data.draft.caption);
-        setPollQuestion(data.draft.pollQuestion);
-        setPollOptions(data.draft.pollOptions);
-        setPosterTheme(data.draft.posterTheme);
-        setBackdropPreset(data.draft.backdropPreset);
+      if (data.draft) {
+        setActiveMode('custom');
+        if (!data.keepCustomPoster) {
+          setKicker(data.draft.kicker);
+          setHeadline(data.draft.headline);
+          setSubline(data.draft.subline);
+          setCaption(data.draft.caption);
+          setPollQuestion(data.draft.pollQuestion);
+          setPollOptions(data.draft.pollOptions);
+          setPosterTheme(data.draft.posterTheme);
+          setBackdropPreset(data.draft.backdropPreset);
+        }
+        setLastEngine(data.draft.engineUsed);
       }
       if (data.resolvedPosterDataUrl) {
         setCustomPosterDataUrl(data.resolvedPosterDataUrl);
       } else if (pendingUploadDataUrl) {
         setCustomPosterDataUrl(pendingUploadDataUrl);
       }
-      setLastEngine(data.draft.engineUsed);
       setUploadedImage(null);
 
       setChatHistory((prev) => [

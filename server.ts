@@ -46,6 +46,7 @@ import {
 } from './server/cinemaMinimal.ts';
 import { lookupRichMovieInFlimfyBoxDb } from './server/dostGrounding.ts';
 import { handleBossPmTextMessage } from './server/bossPmStudio.ts';
+import { runCreativeAgentTurn } from './server/creativeAgent.ts';
 import {
   getAutonomousBotStatus,
   handleAdminPmCommand,
@@ -1288,7 +1289,7 @@ async function startServer() {
     }
   });
 
-  // 4B. Interactive Creative Director Agent Chat & Custom Topic Studio
+  // 4B. Real Tool-Calling Creative Partner Agent Chat & Custom Studio
   app.post('/api/creative/chat', async (req, res) => {
     try {
       const state = loadWorkspace();
@@ -1317,32 +1318,7 @@ async function startServer() {
         return;
       }
 
-      // 1. Handle Boss asking why a template was generated / telling us to use their uploaded poster
-      const askingAboutCustomPoster =
-        /\b(jo poster|maine diya|mera poster|use my poster|poster ku gen|kyu gen|kyun gen|generate mat|template mat|yahi poster|wo use karo)\b/i.test(
-          prompt
-        );
-      if (askingAboutCustomPoster && (body.hasCustomPoster || hasImage) && body.currentDraft?.headline) {
-        res.json({
-          agentReply:
-            'Sorry Boss! Aapka diya hua original poster hi ab Live Poster Preview me set kar diya hai — koi template generate nahi hoga. Neeche "Send Edited Poster + Caption to Admin PM" dabate hi yahi exact poster Admin PM pe jayega!',
-          keepCustomPoster: true,
-          draft: {
-            kicker: body.currentDraft.kicker || 'FLIMFYBOX SPECIAL',
-            headline: body.currentDraft.headline,
-            subline: body.currentDraft.subline || `Join ${state.channelHandle}`,
-            caption: body.currentDraft.caption || '',
-            pollQuestion: body.currentDraft.pollQuestion || '',
-            pollOptions: body.currentDraft.pollOptions || [],
-            posterTheme: body.currentDraft.posterTheme || 'hype',
-            backdropPreset: body.currentDraft.backdropPreset || 'blockbuster',
-            engineUsed: 'Boss Custom Poster',
-          },
-        });
-        return;
-      }
-
-      // 2. Detect URLs in prompt (direct image URL vs webpage URL like RottenTomatoes/IMDb/TMDB)
+      // 1. If Boss uploaded an image OR pasted a direct image URL, fetch/keep it and inspect with Vision
       const urlMatch = prompt.match(/https?:\/\/[^\s]+/i);
       const rawUrl = urlMatch ? urlMatch[0] : '';
       const isDirectImageUrl = /\.(?:jpg|jpeg|png|webp)(?:\?.*)?$/i.test(rawUrl);
@@ -1362,41 +1338,14 @@ async function startServer() {
         }
       }
 
-      let cleanPrompt = prompt;
-      if (rawUrl) {
-        const withoutUrl = prompt.replace(rawUrl, '').trim();
-        if (withoutUrl) {
-          cleanPrompt = withoutUrl;
-        } else if (!isDirectImageUrl) {
-          // Extract movie slug from webpage URL (e.g. /m/abigail_2024 -> Abigail 2024)
-          try {
-            const u = new URL(rawUrl);
-            const seg = u.pathname
-              .split('/')
-              .filter(Boolean)
-              .pop()
-              ?.replace(/[_-]+/g, ' ')
-              .trim();
-            cleanPrompt = seg || '';
-          } catch {
-            cleanPrompt = '';
-          }
-        } else {
-          cleanPrompt = '';
-        }
-      }
-
-      // 3. Vision analysis if an image was uploaded OR fetched from image URL
       let visionNote = '';
-      let visionTitle = '';
       if (effectiveImageBase64) {
         const vision = await analyzeImageWithFreeVision({
           imageBase64: effectiveImageBase64,
           mimeType: effectiveMime,
-          promptHint: cleanPrompt || 'Analyze uploaded cinema poster/screenshot and identify exact movie title & year',
+          promptHint: prompt || 'Analyze uploaded cinema poster/screenshot and identify exact movie title & year',
         });
         if (vision) {
-          visionTitle = vision.detectedTitle || '';
           visionNote = [
             vision.detectedTitle ? `Title: ${vision.detectedTitle}` : '',
             vision.extractedText ? `Visible text: ${vision.extractedText}` : '',
@@ -1408,156 +1357,30 @@ async function startServer() {
         }
       }
 
-      // 4. Detect if Boss pasted their own full Movie Review (preserve their rating/IMDb/#ID!)
-      const isBossReviewPaste =
-        /\b(my\s*rating|imdb)\b/i.test(cleanPrompt) && /#\d{2,6}|\d(?:\.\d)?\/10/i.test(cleanPrompt);
+      // 2. Run the real tool-calling LLM agent loop (TMDB, Google News, FlimfyBox DB, Webpage Reader, Studio Draft/Review)
+      const result = await runCreativeAgentTurn({
+        prompt,
+        history: Array.isArray(body.history) ? body.history : [],
+        visionNote: visionNote || undefined,
+        hasCustomPoster: Boolean(resolvedPosterDataUrl || body.hasCustomPoster),
+        currentDraft: body.currentDraft,
+        brandName: state.brandName,
+        channelHandle: state.channelHandle,
+      });
 
-      const lookupSeed =
-        cleanPrompt ||
-        visionTitle ||
-        (body.currentDraft?.headline && isDirectImageUrl ? body.currentDraft.headline : '') ||
-        '';
-
-      const [researchedFacts, dbLookupHint] = await Promise.all([
-        lookupSeed && !isBossReviewPaste ? researchMovieFacts(lookupSeed) : Promise.resolve(null),
-        lookupSeed && /\b(db|database|available|check kar|flimfybox pe)\b/i.test(cleanPrompt)
-          ? lookupRichMovieInFlimfyBoxDb(lookupSeed)
-          : Promise.resolve(null),
-      ]);
-
-      // If Boss didn't give an image, try fetching the real TMDB w1280 backdrop as poster!
-      if (!resolvedPosterDataUrl && !body.hasCustomPoster && researchedFacts?.backdropUrl) {
-        const tmdbBuf = await fetchOriginalPosterBuffer(researchedFacts.backdropUrl);
+      // 3. If no custom poster was supplied by Boss and agent found a verified TMDB backdrop for a new draft, attach it
+      if (!resolvedPosterDataUrl && !body.hasCustomPoster && result.suggestedBackdropUrl && result.draft) {
+        const tmdbBuf = await fetchOriginalPosterBuffer(result.suggestedBackdropUrl);
         if (tmdbBuf) {
           resolvedPosterDataUrl = `data:${tmdbBuf.mime};base64,${tmdbBuf.buffer.toString('base64')}`;
         }
       }
 
-      if (isBossReviewPaste) {
-        const titleLine = cleanPrompt.split(/\r?\n/)[0]?.trim() || researchedFacts?.title || 'Movie Review';
-        const myRatingMatch = cleanPrompt.match(/my\s*rating\s*[-:]\s*([0-9.]+)\s*\/10\s*(?:\[([^\]]+)\])?/i);
-        const imdbMatch = cleanPrompt.match(/imdb\s*[-:]\s*([0-9.]+)(?:\s*\/10)?/i);
-        const idMatch = cleanPrompt.match(/#(\d{2,6})/);
-        const bodyOnly = cleanPrompt
-          .replace(titleLine, '')
-          .replace(/my\s*rating\s*[-:][^\n]*/i, '')
-          .replace(/imdb\s*[-:][^\n]*/i, '')
-          .replace(/#\d{2,6}/g, '')
-          .replace(/\s+/g, ' ')
-          .trim();
-
-        const formattedLines = [
-          `🎬 ${titleLine}`,
-          '',
-          bodyOnly,
-          '',
-          myRatingMatch
-            ? `⭐ My Rating: ${myRatingMatch[1]}/10${myRatingMatch[2] ? ` [${myRatingMatch[2]}]` : ''}`
-            : '',
-          imdbMatch ? `📊 IMDb: ${imdbMatch[1]}/10` : '',
-          idMatch ? `🆔 #${idMatch[1]}` : '',
-        ].filter((l, idx, arr) => l !== '' || (idx > 0 && arr[idx - 1] !== ''));
-
-        const reviewDraft = {
-          kicker: 'FLIMFYBOX REVIEW',
-          headline: titleLine.slice(0, 90),
-          subline: `Join ${state.channelHandle} for honest reviews`,
-          caption: formattedLines.join('\n').trim(),
-          pollQuestion: `${titleLine.replace(/\s*\(\d{4}\)/, '')} aapne dekhi?`,
-          pollOptions: ['Must Watch 🔥', 'Good Watch 👍', 'Skip ❌'],
-          posterTheme: 'premiere' as const,
-          backdropPreset: 'premiere' as const,
-          engineUsed: 'Boss Review Formatter',
-        };
-
-        res.json({
-          agentReply: resolvedPosterDataUrl
-            ? `🎬 "${titleLine}" ka aapka review clean format me ready hai aur aapka poster bhi Preview me set hai Boss!`
-            : `🎬 "${titleLine}" ka aapka review clean format me ready kar diya Boss! Rating, IMDb aur #ID exact rakha hai.`,
-          visionNote: visionNote || undefined,
-          resolvedPosterDataUrl,
-          draft: reviewDraft,
-        });
-        return;
-      }
-
-      const historyContext = Array.isArray(body.history)
-        ? body.history
-            .slice(-6)
-            .map((h) => `${h.role === 'boss' ? 'Boss' : 'Creative Agent'}: ${String(h.text || '').slice(0, 180)}`)
-            .join('\n')
-        : '';
-
-      const currentDraftBlock =
-        body.currentDraft?.headline || body.currentDraft?.caption
-          ? `Current draft being refined -> Headline: "${body.currentDraft.headline || ''}", Caption: "${body.currentDraft.caption || ''}"`
-          : '';
-
-      const topicTitle = (
-        (researchedFacts ? `${researchedFacts.title}${researchedFacts.year ? ` (${researchedFacts.year})` : ''}` : '') ||
-        visionTitle ||
-        dbLookupHint?.title ||
-        cleanPrompt ||
-        body.currentDraft?.headline ||
-        'FlimfyBox Cinema Special'
-      ).slice(0, 90);
-
-      const contextParts = [
-        cleanPrompt ? `Boss request: ${cleanPrompt}` : 'Boss provided a cinema poster/link for a post.',
-        researchedFacts
-          ? `[VERIFIED TMDB FACTS — DO NOT INVENT DATES/DIRECTORS] Title: ${researchedFacts.title} (${researchedFacts.year || 'TBA'}) | Release: ${researchedFacts.releaseDate || 'TBA'} | Director: ${researchedFacts.director || 'Unknown'} | Cast: ${researchedFacts.cast?.join(', ') || 'Unknown'} | Rating: ${researchedFacts.rating || 'N/A'} | Plot: ${researchedFacts.overview || ''}`
-          : '',
-        visionNote ? `Vision reading of poster: ${visionNote}` : '',
-        dbLookupHint
-          ? `Found in FlimfyBox DB: ${dbLookupHint.title} (${dbLookupHint.year || ''}) | ${dbLookupHint.genre || ''} | ${dbLookupHint.language || ''} | Rating: ${dbLookupHint.rating || 'N/A'}`
-          : '',
-        currentDraftBlock,
-        historyContext ? `Recent chat:\n${historyContext}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const generated = await generateCreativeDraft({
-        topicTitle,
-        sourceLabel: dbLookupHint
-          ? 'FlimfyBox DB'
-          : researchedFacts
-            ? 'TMDB Verified Facts'
-            : effectiveImageBase64
-              ? 'Boss Poster (Vision)'
-              : 'Boss Custom Topic',
-        contextSummary: contextParts,
-        hypeStage: /diwali|holi|eid|festival/i.test(cleanPrompt)
-          ? 'festival'
-          : /coming|today|upcoming|aane wala/i.test(cleanPrompt)
-            ? 'pre_hype'
-            : 'standard',
-        bossDirection:
-          cleanPrompt ||
-          'Write a crisp, natural Hinglish Telegram post grounded strictly in the verified facts and poster above. Never invent dates or directors.',
-        preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
-        brandName: state.brandName,
-        channelHandle: state.channelHandle,
-      });
-
-      let agentReply = '';
-      if (isDirectImageUrl && resolvedPosterDataUrl && !cleanPrompt) {
-        agentReply = `🖼️ Link se aapka poster fetch karke Live Poster Preview me laga diya Boss! "${generated.headline}" ke liye caption + poll bhi ready hai.`;
-      } else if (visionNote && resolvedPosterDataUrl) {
-        agentReply = `👀 Aapki image dekh kar "${generated.headline}" ka draft ready hai aur aapka hi poster Preview me set kar diya hai Boss!`;
-      } else if (researchedFacts) {
-        agentReply = `🎬 ${researchedFacts.title} (${researchedFacts.year || 'N/A'}) — Dir: ${researchedFacts.director || 'N/A'} | Release: ${researchedFacts.releaseDate || 'N/A'} | Rating: ${researchedFacts.rating || 'N/A'}. Real TMDB facts + backdrop ke saath draft ready hai Boss!`;
-      } else if (dbLookupHint) {
-        agentReply = `📦 "${dbLookupHint.title}" FlimfyBox DB me mil gayi! Verified draft ready hai, preview check karo Boss.`;
-      } else {
-        agentReply = `✍️ "${generated.headline}" update ho gaya Boss — caption/poll preview me dekh lo, kuch badalna ho toh batao.`;
-      }
-
       res.json({
-        agentReply,
+        agentReply: result.agentReply,
         visionNote: visionNote || undefined,
         resolvedPosterDataUrl,
-        draft: generated,
+        draft: result.draft,
       });
     } catch (error) {
       res.status(500).json({

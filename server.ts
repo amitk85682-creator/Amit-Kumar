@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createServer as createViteServer } from 'vite';
 import {
+  analyzeImageWithFreeVision,
   generateCreativeDraft,
   generateDailyBossBrief,
   generateMovieDostReply,
@@ -1281,6 +1282,197 @@ async function startServer() {
           error instanceof Error
             ? error.message
             : 'AI draft generation failed. Check GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+  });
+
+  // 4B. Interactive Creative Director Agent Chat & Custom Topic Studio
+  app.post('/api/creative/chat', async (req, res) => {
+    try {
+      const state = loadWorkspace();
+      const body = req.body as {
+        prompt?: string;
+        history?: Array<{ role: 'boss' | 'agent'; text: string }>;
+        imageBase64?: string;
+        imageMimeType?: string;
+        currentDraft?: {
+          kicker?: string;
+          headline?: string;
+          subline?: string;
+          caption?: string;
+          pollQuestion?: string;
+          pollOptions?: string[];
+        };
+      };
+
+      const prompt = String(body.prompt || '').trim();
+      const hasImage = Boolean(body.imageBase64 && body.imageBase64.trim().length > 64);
+      if (!prompt && !hasImage) {
+        res.status(400).json({ error: 'Enter a topic/instruction or upload an image.' });
+        return;
+      }
+
+      let visionNote = '';
+      let visionTitle = '';
+      if (hasImage && body.imageBase64) {
+        const vision = await analyzeImageWithFreeVision({
+          imageBase64: body.imageBase64,
+          mimeType: body.imageMimeType || 'image/png',
+          promptHint: prompt || 'Analyze uploaded cinema poster/screenshot',
+        });
+        if (vision) {
+          visionTitle = vision.detectedTitle || '';
+          visionNote = [
+            vision.detectedTitle ? `Title: ${vision.detectedTitle}` : '',
+            vision.extractedText ? `Visible text: ${vision.extractedText}` : '',
+            vision.releaseOrEventHint ? `Event/Date: ${vision.releaseOrEventHint}` : '',
+            vision.summary,
+          ]
+            .filter(Boolean)
+            .join(' | ');
+        }
+      }
+
+      const historyContext = Array.isArray(body.history)
+        ? body.history
+            .slice(-6)
+            .map((h) => `${h.role === 'boss' ? 'Boss' : 'Creative Agent'}: ${String(h.text || '').slice(0, 180)}`)
+            .join('\n')
+        : '';
+
+      const currentDraftBlock =
+        body.currentDraft?.headline || body.currentDraft?.caption
+          ? `Current draft being refined -> Headline: "${body.currentDraft.headline || ''}", Caption: "${body.currentDraft.caption || ''}"`
+          : '';
+
+      const dbLookupHint =
+        /\b(db|database|available|check kar|flimfybox pe)\b/i.test(prompt)
+          ? await lookupRichMovieInFlimfyBoxDb(prompt)
+          : null;
+
+      const topicTitle = (visionTitle || dbLookupHint?.title || prompt || 'FlimfyBox Cinema Special').slice(0, 90);
+      const contextParts = [
+        prompt ? `Boss request: ${prompt}` : 'Boss uploaded a cinema image for a post.',
+        visionNote ? `Vision reading of uploaded image: ${visionNote}` : '',
+        dbLookupHint
+          ? `Found in FlimfyBox DB: ${dbLookupHint.title} (${dbLookupHint.year || ''}) | ${dbLookupHint.genre || ''} | ${dbLookupHint.language || ''} | Rating: ${dbLookupHint.rating || 'N/A'}`
+          : '',
+        currentDraftBlock,
+        historyContext ? `Recent chat:\n${historyContext}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const generated = await generateCreativeDraft({
+        topicTitle,
+        sourceLabel: dbLookupHint ? 'FlimfyBox DB' : hasImage ? 'Boss Uploaded Image (Vision)' : 'Boss Custom Topic',
+        contextSummary: contextParts,
+        hypeStage: /diwali|holi|eid|festival/i.test(prompt)
+          ? 'festival'
+          : /coming|today|upcoming|aane wala/i.test(prompt)
+            ? 'pre_hype'
+            : 'standard',
+        bossDirection: prompt || 'Create a punchy Hinglish post + poster + poll from the uploaded image.',
+        preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
+        brandName: state.brandName,
+        channelHandle: state.channelHandle,
+      });
+
+      const agentReply = visionNote
+        ? `👀 Image dekh kar "${generated.headline}" ka draft + poster ready kar diya Boss! Neeche preview dekh lo, ya bolo toh aur funny/short kar doon.`
+        : dbLookupHint
+          ? `🎬 "${dbLookupHint.title}" FlimfyBox DB me mil gayi! Draft + poster ready hai, check kar lo Boss.`
+          : `✅ "${generated.headline}" ka Hinglish draft, poll aur poster ready hai Boss! Bolo toh tone change karun ya seedha Admin PM pe bhejo.`;
+
+      res.json({
+        agentReply,
+        visionNote: visionNote || undefined,
+        draft: generated,
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Creative Agent chat failed.',
+      });
+    }
+  });
+
+  // 4C. Send Custom Creative Studio Draft + Rendered Poster PNG to Admin PM Approval
+  app.post('/api/creative/send-pm', async (req, res) => {
+    try {
+      const state = loadWorkspace();
+      const body = req.body as {
+        kicker?: string;
+        headline?: string;
+        subline?: string;
+        caption?: string;
+        pollQuestion?: string;
+        pollOptions?: string[];
+        posterTheme?: DraftItem['posterTheme'];
+        backdropPreset?: DraftItem['backdropPreset'];
+        posterPngBase64?: string;
+        sourceUrl?: string;
+        sourceTitle?: string;
+      };
+
+      const headline = String(body.headline || '').trim();
+      const caption = String(body.caption || '').trim();
+      if (!headline || !caption) {
+        res.status(400).json({ error: 'Headline and caption are required.' });
+        return;
+      }
+      if (!body.posterPngBase64) {
+        res.status(400).json({ error: 'Rendered poster PNG is required.' });
+        return;
+      }
+
+      const publicHandle = state.channelHandle.replace(/^@/, '') || 'FlimfyBoxx';
+      const safeSourceUrl =
+        body.sourceUrl && body.sourceUrl.startsWith('https://')
+          ? body.sourceUrl
+          : `https://t.me/${publicHandle}`;
+
+      const item: DraftItem = {
+        id: `custom_${crypto.randomBytes(5).toString('hex')}`,
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        sourceTitle: String(body.sourceTitle || headline).slice(0, 90),
+        sourceLabel: 'Boss Creative Studio',
+        sourceUrl: safeSourceUrl,
+        sourceCategory: 'festival',
+        isVerifiedLive: true,
+        hypeStage: 'standard',
+        kicker: String(body.kicker || 'BOSS STUDIO').slice(0, 28),
+        headline: headline.slice(0, 90),
+        subline: String(body.subline || `Join ${state.channelHandle}`).slice(0, 90),
+        caption: caption.slice(0, 1800),
+        pollQuestion: String(body.pollQuestion || '').slice(0, 200),
+        pollOptions: Array.isArray(body.pollOptions)
+          ? body.pollOptions.map((o) => String(o).trim()).filter(Boolean).slice(0, 3)
+          : [],
+        posterTheme: body.posterTheme || 'hype',
+        backdropPreset: body.backdropPreset || 'blockbuster',
+        engineUsed: 'Boss Creative Studio',
+        posterSaved: true,
+        adminPmSent: false,
+        telegramDelivered: false,
+      };
+
+      const posterBuffer = saveDraftPosterPng(item.id, body.posterPngBase64);
+      const pmSent = await sendDraftToAdminPmForApproval(item, posterBuffer);
+      item.adminPmSent = pmSent;
+
+      state.queue = [item, ...state.queue].slice(0, 40);
+      saveWorkspace(state);
+
+      res.json({
+        ok: true,
+        adminPmSent: pmSent,
+        item,
+        state: sanitizeStateForClient(state),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to send custom draft to Admin PM.',
       });
     }
   });

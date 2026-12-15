@@ -90,6 +90,26 @@ export function CreativeStudioView({
   const [backdropPreset, setBackdropPreset] = useState<BackdropPresetKey>('blockbuster');
   const [aspect, setAspect] = useState<'4:5' | '16:9'>('16:9');
   const [lastEngine, setLastEngine] = useState<string>('Ready for your topic or live signal');
+  const [customPosterDataUrl, setCustomPosterDataUrl] = useState<string | null>(null);
+
+  const convertDataUrlToPng = (dataUrl: string): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || 1280;
+        canvas.height = img.naturalHeight || 720;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Canvas context unavailable'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        resolve(canvas.toDataURL('image/png'));
+      };
+      img.onerror = () => reject(new Error('Could not decode custom poster image'));
+      img.src = dataUrl;
+    });
 
   useEffect(() => {
     if (!selectedSignalId && verifiedSignals.length > 0) {
@@ -130,6 +150,13 @@ export function CreativeStudioView({
     setChatHistory((prev) => [...prev, bossTurn]);
     if (!overridePrompt) setAgentPrompt('');
 
+    const pendingUploadDataUrl = uploadedImage
+      ? `data:${uploadedImage.mimeType};base64,${uploadedImage.base64}`
+      : null;
+    if (pendingUploadDataUrl) {
+      setCustomPosterDataUrl(pendingUploadDataUrl);
+    }
+
     try {
       const res = await apiFetch('/api/creative/chat', {
         method: 'POST',
@@ -138,13 +165,19 @@ export function CreativeStudioView({
           history: chatHistory.slice(-6).map((t) => ({ role: t.role, text: t.text })),
           imageBase64: uploadedImage?.base64,
           imageMimeType: uploadedImage?.mimeType,
-          currentDraft: headline || caption ? { kicker, headline, subline, caption, pollQuestion, pollOptions } : undefined,
+          hasCustomPoster: Boolean(pendingUploadDataUrl || customPosterDataUrl),
+          currentDraft:
+            headline || caption
+              ? { kicker, headline, subline, caption, pollQuestion, pollOptions, posterTheme, backdropPreset }
+              : undefined,
         }),
       });
       const data = (await res.json()) as {
         error?: string;
         agentReply?: string;
         visionNote?: string;
+        resolvedPosterDataUrl?: string;
+        keepCustomPoster?: boolean;
         draft?: {
           kicker: string;
           headline: string;
@@ -163,14 +196,21 @@ export function CreativeStudioView({
       }
 
       setActiveMode('custom');
-      setKicker(data.draft.kicker);
-      setHeadline(data.draft.headline);
-      setSubline(data.draft.subline);
-      setCaption(data.draft.caption);
-      setPollQuestion(data.draft.pollQuestion);
-      setPollOptions(data.draft.pollOptions);
-      setPosterTheme(data.draft.posterTheme);
-      setBackdropPreset(data.draft.backdropPreset);
+      if (!data.keepCustomPoster) {
+        setKicker(data.draft.kicker);
+        setHeadline(data.draft.headline);
+        setSubline(data.draft.subline);
+        setCaption(data.draft.caption);
+        setPollQuestion(data.draft.pollQuestion);
+        setPollOptions(data.draft.pollOptions);
+        setPosterTheme(data.draft.posterTheme);
+        setBackdropPreset(data.draft.backdropPreset);
+      }
+      if (data.resolvedPosterDataUrl) {
+        setCustomPosterDataUrl(data.resolvedPosterDataUrl);
+      } else if (pendingUploadDataUrl) {
+        setCustomPosterDataUrl(pendingUploadDataUrl);
+      }
       setLastEngine(data.draft.engineUsed);
       setUploadedImage(null);
 
@@ -222,15 +262,17 @@ export function CreativeStudioView({
     setLoading(true);
     setStatusMsg(null);
     try {
-      const posterPngBase64 = await renderPosterToPngDataUrl({
-        brandName,
-        kicker,
-        headline,
-        subline,
-        theme: posterTheme,
-        backdropPreset,
-        aspect,
-      });
+      const posterPngBase64 = customPosterDataUrl
+        ? await convertDataUrlToPng(customPosterDataUrl)
+        : await renderPosterToPngDataUrl({
+            brandName,
+            kicker,
+            headline,
+            subline,
+            theme: posterTheme,
+            backdropPreset,
+            aspect,
+          });
 
       if (activeMode === 'signal' && selectedSignal) {
         await onGenerateFromLiveSignal({
@@ -645,16 +687,38 @@ export function CreativeStudioView({
               </div>
             </div>
 
-            <PosterCanvas
-              brandName={brandName}
-              kicker={kicker}
-              headline={headline || selectedSignal?.title || 'Apna Topic Ya Idea Upar Likho'}
-              subline={subline}
-              theme={posterTheme}
-              backdropPreset={backdropPreset}
-              aspect={aspect}
-              showDownloadButton
-            />
+            {customPosterDataUrl ? (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                  <span className="font-medium">Using Your Original / Grounded Poster</span>
+                  <button
+                    type="button"
+                    onClick={() => setCustomPosterDataUrl(null)}
+                    className="font-medium text-rose-700 hover:underline cursor-pointer"
+                  >
+                    Switch to Template
+                  </button>
+                </div>
+                <div className="overflow-hidden rounded-xl border border-zinc-200 bg-zinc-950">
+                  <img
+                    src={customPosterDataUrl}
+                    alt={headline || 'Custom Poster'}
+                    className="w-full max-h-[420px] object-contain mx-auto"
+                  />
+                </div>
+              </div>
+            ) : (
+              <PosterCanvas
+                brandName={brandName}
+                kicker={kicker}
+                headline={headline || selectedSignal?.title || 'Apna Topic Ya Idea Upar Likho'}
+                subline={subline}
+                theme={posterTheme}
+                backdropPreset={backdropPreset}
+                aspect={aspect}
+                showDownloadButton
+              />
+            )}
 
             {pollQuestion && pollOptions.length > 0 && (
               <div className="border-t border-zinc-100 pt-4">

@@ -8,12 +8,8 @@ import type {
   ScoutSignal,
   WorkspaceState,
 } from '../src/types.ts';
-import {
-  checkSpamMessage,
-  GROQ_VISION_MODELS,
-  isSafePublicImageUrl,
-  parseVisionAnalysisJson,
-} from './ai.ts';
+import { checkSpamMessage, GROQ_VISION_MODELS, isSafePublicImageUrl, parseVisionAnalysisJson } from './ai.ts';
+import { formatCleanMovieReviewHtml } from './cinemaMinimal.ts';
 import {
   buildCasualGroupTeaser,
   buildMemoryContextBrief,
@@ -1133,6 +1129,40 @@ export function runMatrixSimulation(liveState?: WorkspaceState): MatrixSimulatio
           passed: !checked.caption.includes('12 Jan 2027'),
           actual: `caption="${checked.caption}"`,
           details: 'Blocks LLM-invented release dates when source gives no date.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'RV1',
+      'News & Poster Quality',
+      'Option 1 Clean Minimal Movie Review HTML formats Abigail (2024) cleanly',
+      'Produces spoiler-free Hinglish layout with My Rating, IMDb, #ID & zero em-dashes',
+      () => {
+        const html = formatCleanMovieReviewHtml({
+          id: '1055',
+          title: 'Abigail',
+          year: '2024',
+          genre: 'Horror, Thriller, Dark Comedy',
+          reviewText:
+            'Aam movies me jahan kidnappers bachi ko darate hain, yahan bachi hi kidnappers ki jaan ke peeche pad jaati hai. Zyada spoiler dena bekar hai, par full paisa vasool hai.',
+          myRating: '7.5',
+          verdict: 'Good Watch',
+          imdbRating: '6.5',
+        });
+        const passed =
+          html.includes('🎬 <b>Abigail (2024)</b>') &&
+          html.includes('🎭 Horror · Thriller · Dark Comedy') &&
+          html.includes('⭐ My Rating: 7.5/10 [Good Watch]') &&
+          html.includes('📊 IMDb: 6.5/10') &&
+          html.includes('🆔 #1055') &&
+          !html.includes('—');
+        return {
+          passed,
+          actual: html.split('\n').slice(0, 2).join(' | '),
+          details: 'Verified Option 1 Clean Minimal review formatting.',
         };
       }
     )

@@ -241,6 +241,77 @@ export function formatChannelUpdateHtml(draft: ChannelUpdateDraftInput): string 
   return joined.length > 1024 ? `${joined.slice(0, 1020)}…` : joined;
 }
 
+export interface CleanMovieReviewInput {
+  id?: string | number | null;
+  title: string;
+  year?: string | number | null;
+  genre?: string | string[] | null;
+  reviewText: string;
+  myRating?: string | number | null;
+  verdict?: string | null;
+  imdbRating?: string | number | null;
+}
+
+/**
+ * Option 1: Clean Minimal Movie Review Format (human Hinglish, spoiler-free, mobile-first).
+ */
+export function formatCleanMovieReviewHtml(input: CleanMovieReviewInput): string {
+  const safeTitle = escapeTelegramHtml(input.title.trim() || 'Movie Review');
+  const year = formatYear(input.year);
+  const titleLine = year ? `🎬 <b>${safeTitle} (${escapeTelegramHtml(year)})</b>` : `🎬 <b>${safeTitle}</b>`;
+
+  const genreList = Array.isArray(input.genre)
+    ? input.genre.flatMap((g) => String(g || '').split(/[,/|•·]+/))
+    : String(input.genre || '').split(/[,/|•·]+/);
+  const cleanGenres = Array.from(
+    new Set(
+      genreList
+        .map((g) => g.trim())
+        .filter((g) => Boolean(g) && g.toLowerCase() !== 'n/a' && g.toLowerCase() !== 'unknown')
+    )
+  ).slice(0, 4);
+  const genreLine = cleanGenres.length > 0 ? `🎭 ${cleanGenres.map(escapeTelegramHtml).join(' · ')}` : '';
+
+  const cleanReview = escapeTelegramHtml(
+    String(input.reviewText || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s*[—–]\s*/g, ', ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+
+  const rawMy = Number.parseFloat(String(input.myRating ?? '').replace(/\/10/i, '').trim());
+  const myRatingStr =
+    Number.isFinite(rawMy) && rawMy > 0 && rawMy <= 10 ? `${rawMy.toFixed(1).replace(/\.0$/, '')}/10` : '7.5/10';
+  const verdictStr = escapeTelegramHtml(
+    String(input.verdict || '').trim() ||
+      (Number.isFinite(rawMy) && rawMy >= 8 ? 'Must Watch' : Number.isFinite(rawMy) && rawMy >= 6.5 ? 'Good Watch' : 'One-Time Watch')
+  );
+
+  const rawImdb = Number.parseFloat(String(input.imdbRating ?? '').replace(/\/10|★/gi, '').trim());
+  const imdbLine =
+    Number.isFinite(rawImdb) && rawImdb > 0 && rawImdb <= 10
+      ? `📊 IMDb: ${rawImdb.toFixed(1)}/10`
+      : '';
+
+  const cleanId = String(input.id ?? '').trim().replace(/^#/, '');
+  const idLine = cleanId ? `🆔 #${escapeTelegramHtml(cleanId)}` : '';
+
+  const lines = [
+    titleLine,
+    ...(genreLine ? [genreLine] : []),
+    '',
+    cleanReview,
+    '',
+    `⭐ My Rating: ${myRatingStr} [${verdictStr}]`,
+    ...(imdbLine ? [imdbLine] : []),
+    ...(idLine ? [idLine] : []),
+  ];
+
+  const joined = lines.join('\n').trim();
+  return joined.length > 1024 ? `${joined.slice(0, 1020)}…` : joined;
+}
+
 export function buildChannelButtonsForDraft(draft: ChannelUpdateDraftInput): {
   inline_keyboard: Array<Array<{ text: string; url: string }>>;
 } {

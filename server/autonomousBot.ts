@@ -8,6 +8,7 @@ import {
 import {
   fetchTelegramPhotoBase64,
   handleBossPmStudioCallback,
+  handleBossReviewRequest,
   handleIncomingBossPmMessage,
   type TelegramMessagePayload,
 } from './bossPmStudio.ts';
@@ -800,6 +801,16 @@ export async function handleAdminPmCommand(params: {
       notifyAdminOnSkip: true,
     });
     return { handled: true, command: '/scout', replyText: res.summary };
+  }
+
+  if (cmd === '/review') {
+    await handleBossReviewRequest({
+      token: params.token,
+      adminId: params.adminId,
+      chatId: params.adminId,
+      rawQuery: params.text,
+    });
+    return { handled: true, command: '/review' };
   }
 
   if (cmd === '/missing') {

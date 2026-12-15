@@ -4,12 +4,14 @@ import path from 'node:path';
 import {
   analyzeImageWithFreeVision,
   generateCreativeDraft,
+  generateHumanMovieReview,
 } from './ai.ts';
 import {
   buildOfficialFlimfyBoxButtons,
   cleanOneLineHinglishHook,
   FLIMFYBOX_CHANNEL_URL,
   formatCinemaMinimalHtml,
+  formatCleanMovieReviewHtml,
 } from './cinemaMinimal.ts';
 import { lookupRichMovieInFlimfyBoxDb, type RichDbMovie } from './dostGrounding.ts';
 import {
@@ -18,6 +20,7 @@ import {
   recordBossFeedback,
   recordMemory7d,
 } from './memoryBridge.ts';
+import { resolveVisualBackdropForTopic } from './scout.ts';
 import { loadWorkspace, saveWorkspace } from './store.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), '.flimfybox-data');
@@ -369,6 +372,85 @@ export interface TelegramMessagePayload {
   document?: { file_id: string; file_name?: string };
 }
 
+const REVIEW_INTENT_RE = /\b(review\s+(?:post|bana|banado|banao|likh|likho)|ka\s+review|ki\s+review)\b/i;
+
+export async function handleBossReviewRequest(params: {
+  token: string;
+  adminId: string;
+  chatId: string;
+  rawQuery: string;
+}): Promise<{ handled: boolean; postId?: string }> {
+  const cleanedQuery = params.rawQuery
+    .replace(/^\/review\s*/i, '')
+    .replace(/\b(ka|ki|ke|movie|film|review|post|bana|banado|banao|likh|likho|karo|do|de|please|sirf)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleanedQuery) {
+    await tgApi(params.token, 'sendMessage', {
+      chat_id: params.chatId,
+      text: 'Usage: /review Abigail (ya likho "Abigail ka review post bana do")',
+    });
+    return { handled: true };
+  }
+
+  const state = loadWorkspace();
+  const store = loadStudioStore();
+  const movie = await lookupRichMovieInFlimfyBoxDb(cleanedQuery);
+  const title = movie?.title || cleanedQuery;
+  const review = await generateHumanMovieReview({
+    title,
+    year: movie?.year,
+    genre: movie?.genre,
+    language: movie?.language,
+    overview: movie?.overview,
+    imdbRating: movie?.rating,
+    preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
+  });
+
+  const captionHtml = formatCleanMovieReviewHtml({
+    id: movie?.id,
+    title,
+    year: movie?.year,
+    genre: movie?.genre,
+    reviewText: review.reviewText,
+    myRating: review.myRating,
+    verdict: review.verdict,
+    imdbRating: movie?.rating,
+  });
+
+  const posterUrl =
+    movie?.posterUrl || (await resolveVisualBackdropForTopic({ title }));
+
+  const postId = crypto.randomBytes(5).toString('hex');
+  const post: BossPmStudioPost = {
+    postId,
+    kind: movie ? 'db_movie' : 'text_post',
+    isRaw: false,
+    bossPrompt: params.rawQuery,
+    headline: `${title}${movie?.year ? ` (${movie.year})` : ''} Review`,
+    caption: captionHtml,
+    parseMode: 'HTML',
+    posterUrl,
+    downloadLabel: movie ? '📤 Click Here To Download 📤' : undefined,
+    downloadUrl: movie?.watchUrl,
+    movie: movie || undefined,
+  };
+  store.posts[postId] = post;
+  saveStudioStore(store);
+
+  await sendBossStudioPost({
+    token: params.token,
+    chatId: params.chatId,
+    post,
+    captionOverride: captionHtml,
+    replyMarkup: movie?.watchUrl
+      ? buildDbMoviePreviewKeyboard(postId, movie.watchUrl)
+      : buildStudioKeyboard(postId, '🔄 Rewrite', true),
+  });
+  return { handled: true, postId };
+}
+
 export async function handleBossPmTextMessage(params: {
   token: string;
   adminId: string;
@@ -467,7 +549,18 @@ export async function handleBossPmTextMessage(params: {
     }
   }
 
-  // 2. Natural Hinglish DB Check + Movie Post
+  // 2. Clean Minimal Movie Review Mode (/review or "... ka review bana")
+  if (REVIEW_INTENT_RE.test(promptText)) {
+    const rev = await handleBossReviewRequest({
+      token: params.token,
+      adminId: params.adminId,
+      chatId: params.chatId,
+      rawQuery: promptText,
+    });
+    return { handled: rev.handled, kind: 'movie_review', detail: { postId: rev.postId } };
+  }
+
+  // 3. Natural Hinglish DB Check + Movie Post
   if (DB_CHECK_INTENT_RE.test(promptText)) {
     const titleQuery = extractDbMovieTitle(promptText);
     const movie = await lookupRichMovieInFlimfyBoxDb(titleQuery);

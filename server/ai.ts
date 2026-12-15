@@ -633,6 +633,67 @@ Keep total length under 180 words so Boss can read it in 20 seconds on Telegram 
   };
 }
 
+export interface GeneratedHumanReview {
+  reviewText: string;
+  myRating: string;
+  verdict: string;
+  engineUsed: string;
+}
+
+export async function generateHumanMovieReview(params: {
+  title: string;
+  year?: string;
+  genre?: string;
+  language?: string;
+  overview?: string;
+  imdbRating?: string;
+  bossNote?: string;
+  preferenceGuidance?: string;
+}): Promise<GeneratedHumanReview> {
+  const sys = `You are a real Indian movie buff writing a short, honest, spoiler-free Hinglish review for Telegram (like @VishalReviews).
+STYLE RULES:
+- Write 2 crisp, natural Hinglish sentences (30-55 words total) describing the premise hook + honest watchability verdict WITHOUT giving away the ending or twist.
+- Conversational tone like: "Aam movies me jahan kidnappers bachi ko darate hain, yahan bachi hi kidnappers ki jaan ke peeche pad jaati hai. Zyada spoiler dena bekar hai, par full paisa vasool hai, ek baar dekhoge toh maza zaroor aayega."
+- STRICTLY FORBIDDEN: em-dashes (—), markdown (*, _), hashtags, "In this film", "As an AI", or fake facts not in the overview.
+Return STRICT JSON ONLY:
+{ "reviewText": "2 natural Hinglish sentences", "myRating": "number 6.0 to 9.0 like 7.5", "verdict": "Must Watch" | "Good Watch" | "One-Time Watch" }`;
+
+  const userPrompt = [
+    `Movie: ${params.title}${params.year ? ` (${params.year})` : ''}`,
+    params.genre ? `Genre: ${params.genre}` : '',
+    params.language ? `Language: ${params.language}` : '',
+    params.imdbRating ? `IMDb/TMDB: ${params.imdbRating}` : '',
+    params.overview ? `Real Premise: ${params.overview.slice(0, 400)}` : '',
+    params.preferenceGuidance ? `Taste: ${params.preferenceGuidance}` : '',
+    params.bossNote ? `Boss Note: ${params.bossNote}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { parsed, engineUsed } = await callFreeTierJsonLlm(sys, userPrompt);
+  const reviewText = String(parsed.reviewText || '')
+    .replace(/[*_`#]/g, '')
+    .replace(/\s*[—–]\s*/g, ', ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const rawRating = Number.parseFloat(String(parsed.myRating || '7.5'));
+  const myRating = Number.isFinite(rawRating) && rawRating >= 4 && rawRating <= 9.5 ? rawRating.toFixed(1).replace(/\.0$/, '') : '7.5';
+  const verdict = ['Must Watch', 'Good Watch', 'One-Time Watch'].includes(String(parsed.verdict))
+    ? String(parsed.verdict)
+    : Number(myRating) >= 8
+      ? 'Must Watch'
+      : 'Good Watch';
+
+  return {
+    reviewText:
+      reviewText ||
+      `${params.title} ka concept kaafi engaging hai aur bina boring hue end tak baandh ke rakhta hai. Spoiler dena bekar hai, ek baar dekhoge toh maza zaroor aayega.`,
+    myRating,
+    verdict,
+    engineUsed,
+  };
+}
+
 const SPAM_REGEXES = [
   /(https?:\/\/)?(t\.me|telegram\.me)\/\+[A-Za-z0-9_-]+/i,
   /\b(crypto|betting|aviator|teen patti|earn daily|100% profit|dm for paid|guaranteed return|free usdt)\b/i,

@@ -1047,6 +1047,95 @@ export async function resolveVisualBackdropForTopic(params: {
   return undefined;
 }
 
+export interface ResearchedMovieFacts {
+  title: string;
+  year?: string;
+  releaseDate?: string;
+  rating?: string;
+  genres?: string;
+  director?: string;
+  cast?: string[];
+  overview?: string;
+  backdropUrl?: string;
+  tmdbUrl?: string;
+}
+
+export async function researchMovieFacts(rawQuery: string): Promise<ResearchedMovieFacts | null> {
+  const apiKey = process.env.TMDB_API_KEY?.trim();
+  if (!apiKey) return null;
+
+  const yearMatch = rawQuery.match(/\b(19\d{2}|20\d{2})\b/);
+  const yearFilter = yearMatch ? yearMatch[1] : '';
+  const cleaned = rawQuery
+    .replace(/\b(19\d{2}|20\d{2})\b/g, ' ')
+    .replace(/\b(ke|ka|ki|bare|baare|me|mein|kya|khayal|hai|iske|bare|research|karo|batao|bata|kaisi|kaisa|movie|film|review|post|bana|banado|banao|details|info|cast|director|release|date)\b/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s:.-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const query = cleaned || buildTmdbSearchCandidates(rawQuery)[0] || '';
+  if (!query || query.length < 2) return null;
+
+  const isBearer = apiKey.startsWith('eyJ');
+  try {
+    const searchUrl = isBearer
+      ? `https://api.themoviedb.org/3/search/movie?query=${encodeURIComponent(query)}${yearFilter ? `&year=${yearFilter}` : ''}&include_adult=false&language=en-US`
+      : `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(apiKey)}&query=${encodeURIComponent(query)}${yearFilter ? `&year=${yearFilter}` : ''}&include_adult=false&language=en-US`;
+    const res = await fetch(searchUrl, {
+      headers: isBearer ? { Authorization: `Bearer ${apiKey}` } : undefined,
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      results?: Array<{ id: number; title?: string; release_date?: string; popularity?: number }>;
+    };
+    const hit = (data.results || []).sort((a, b) => (b.popularity || 0) - (a.popularity || 0))[0];
+    if (!hit?.id) return null;
+
+    const detailUrl = isBearer
+      ? `https://api.themoviedb.org/3/movie/${hit.id}?append_to_response=credits&language=en-US`
+      : `https://api.themoviedb.org/3/movie/${hit.id}?api_key=${encodeURIComponent(apiKey)}&append_to_response=credits&language=en-US`;
+    const dRes = await fetch(detailUrl, {
+      headers: isBearer ? { Authorization: `Bearer ${apiKey}` } : undefined,
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!dRes.ok) return null;
+    const detail = (await dRes.json()) as {
+      id: number;
+      title?: string;
+      release_date?: string;
+      vote_average?: number;
+      overview?: string;
+      backdrop_path?: string | null;
+      genres?: Array<{ name: string }>;
+      credits?: {
+        cast?: Array<{ name: string }>;
+        crew?: Array<{ name: string; job?: string }>;
+      };
+    };
+
+    const directors = (detail.credits?.crew || [])
+      .filter((c) => c.job === 'Director')
+      .map((c) => c.name)
+      .slice(0, 2);
+    const cast = (detail.credits?.cast || []).slice(0, 4).map((c) => c.name);
+
+    return {
+      title: detail.title || hit.title || query,
+      year: (detail.release_date || '').slice(0, 4) || undefined,
+      releaseDate: detail.release_date || undefined,
+      rating: detail.vote_average ? `${detail.vote_average.toFixed(1)}/10` : undefined,
+      genres: (detail.genres || []).map((g) => g.name).slice(0, 4).join(', ') || undefined,
+      director: directors.join(', ') || undefined,
+      cast: cast.length > 0 ? cast : undefined,
+      overview: detail.overview || undefined,
+      backdropUrl: detail.backdrop_path ? `https://image.tmdb.org/t/p/w1280${detail.backdrop_path}` : undefined,
+      tmdbUrl: `https://www.themoviedb.org/movie/${detail.id}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function inspectImageBufferDimensions(
   buffer: Buffer
 ): { width: number; height: number; isLandscapeOrSquare: boolean } | null {

@@ -20,7 +20,7 @@ import {
   recordBossFeedback,
   recordMemory7d,
 } from './memoryBridge.ts';
-import { resolveVisualBackdropForTopic } from './scout.ts';
+import { researchMovieFacts, resolveVisualBackdropForTopic } from './scout.ts';
 import { loadWorkspace, saveWorkspace } from './store.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), '.flimfybox-data');
@@ -29,6 +29,45 @@ const PENDING_MEDIA_TTL_MS = 3 * 60 * 1000; // 3 minutes window for follow-up co
 
 const DB_CHECK_INTENT_RE =
   /\b(db\s*me(?:in)?|database\s*me(?:in)?|db\s+check|check\s+kar(?:o|na)?|flimfybox\s*(?:db|pe|par)\s*(?:hai|check)|hai\s+ya\s+nahi|available\s+hai\s+kya|db\s+mein\s+hai|mil\s+jayegi\s+kya)\b/i;
+
+export const RESEARCH_OR_QUESTION_RE =
+  /\b(research|kya khayal|kaisi hai|kaisa hai|batao|bata|details|info|cast|director|release date|kab aayegi|kab aayi|plot|story)\b|\?/i;
+
+function escapeHtmlBasic(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+async function fetchGoogleNewsBrief(rawQuery: string): Promise<Array<{ title: string; link: string }>> {
+  const clean = rawQuery
+    .replace(/\b(research|karo|ke bare me|ke baare me|kya khayal hai|kaisi hai|kaisa hai|batao|details|info|please|bro)\b/gi, ' ')
+    .replace(/[?!.,]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean || clean.length < 2) return [];
+  try {
+    const url = `https://news.google.com/rss/search?q=${encodeURIComponent(clean + ' movie')}&hl=en-IN&gl=IN&ceid=IN:en`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const items: Array<{ title: string; link: string }> = [];
+    const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = itemRegex.exec(xml)) !== null && items.length < 2) {
+      const block = m[1];
+      const title = (block.match(/<title><!\[CDATA\[([\s\S]*?)\]\]><\/title>|<title>([\s\S]*?)<\/title>/i)?.[1] ||
+        block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ||
+        '').trim();
+      const link = (block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || '').trim();
+      if (title && link) items.push({ title, link });
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
 
 export interface BossPmStudioPost {
   postId: string;
@@ -641,13 +680,90 @@ export async function handleBossPmTextMessage(params: {
     };
   }
 
-  // 3. General Free-form Boss PM Idea
+  // 2.5 Research / Question Intent -> Live TMDB + FlimfyBox DB + Google News Brief (no hallucination)
+  if (RESEARCH_OR_QUESTION_RE.test(promptText)) {
+    const [facts, dbMovie, newsHits] = await Promise.all([
+      researchMovieFacts(promptText),
+      lookupRichMovieInFlimfyBoxDb(promptText),
+      fetchGoogleNewsBrief(promptText),
+    ]);
+
+    if (!facts && !dbMovie && newsHits.length === 0) {
+      await tgApi(params.token, 'sendMessage', {
+        chat_id: params.chatId,
+        text: `🔍 <b>Research Result:</b>\n"${escapeHtmlBasic(promptText)}" ke liye TMDB, FlimfyBox DB ya Google News par koi verified match nahi mila.\n\n💡 Exact movie name + year likh kar try karein (e.g. <code>Abigail 2024 research karo</code>).`,
+        parse_mode: 'HTML',
+      });
+      return { handled: true, kind: 'research_brief', detail: { found: false } };
+    }
+
+    const lines: string[] = ['🔍 <b>Verified Movie Research Brief</b>'];
+    if (facts) {
+      const yr = facts.year ? ` (${escapeHtmlBasic(facts.year)})` : '';
+      lines.push(`\n🎬 <b>${escapeHtmlBasic(facts.title)}${yr}</b>`);
+      if (facts.releaseDate) lines.push(`📅 <b>Release Date:</b> ${escapeHtmlBasic(facts.releaseDate)}`);
+      if (facts.director) lines.push(`🎥 <b>Director:</b> ${escapeHtmlBasic(facts.director)}`);
+      if (facts.cast && facts.cast.length > 0) {
+        lines.push(`🎭 <b>Cast:</b> ${escapeHtmlBasic(facts.cast.join(', '))}`);
+      }
+      if (facts.genres) lines.push(`🏷️ <b>Genre:</b> ${escapeHtmlBasic(facts.genres)}`);
+      if (facts.rating) lines.push(`⭐ <b>TMDB Rating:</b> ${escapeHtmlBasic(facts.rating)}`);
+      if (facts.overview) {
+        const shortPlot = facts.overview.length > 320 ? `${facts.overview.slice(0, 317)}...` : facts.overview;
+        lines.push(`\n📖 <b>Plot:</b> ${escapeHtmlBasic(shortPlot)}`);
+      }
+      if (facts.tmdbUrl) {
+        lines.push(`🔗 <a href="${escapeHtmlBasic(facts.tmdbUrl)}">TMDB Official Page</a>`);
+      }
+    }
+
+    if (dbMovie) {
+      const qual = dbMovie.qualities?.length ? dbMovie.qualities.join(', ') : 'HD';
+      const dbLink = dbMovie.watchUrl ? ` — <a href="${escapeHtmlBasic(dbMovie.watchUrl)}">Open</a>` : '';
+      lines.push(`\n📦 <b>FlimfyBox DB:</b> ✅ Available (${escapeHtmlBasic(qual)})${dbLink}`);
+    } else {
+      lines.push(`\n📦 <b>FlimfyBox DB:</b> ❌ Abhi DB mein nahi hai`);
+    }
+
+    if (newsHits.length > 0) {
+      lines.push(`\n📰 <b>Google News:</b>`);
+      for (const item of newsHits) {
+        lines.push(`• <a href="${escapeHtmlBasic(item.link)}">${escapeHtmlBasic(item.title)}</a>`);
+      }
+    }
+
+    const suggestedTitle = facts?.title
+      ? `${facts.title}${facts.year ? ` ${facts.year}` : ''}`
+      : dbMovie?.title || promptText.slice(0, 40);
+    lines.push(`\n💡 Option 1 Review post banane ke liye likhein:\n<code>/review ${escapeHtmlBasic(suggestedTitle)}</code>`);
+
+    await tgApi(params.token, 'sendMessage', {
+      chat_id: params.chatId,
+      text: lines.join('\n'),
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
+    return {
+      handled: true,
+      kind: 'research_brief',
+      detail: { found: true, title: facts?.title || dbMovie?.title || null },
+    };
+  }
+
+  // 3. General Free-form Boss PM Idea (fact-grounded with TMDB when matched)
+  const researchedFacts = await researchMovieFacts(promptText);
+  const enrichedContext = researchedFacts
+    ? `${promptText}\n\n[VERIFIED TMDB FACTS — DO NOT INVENT DATES/DIRECTORS]\nTitle: ${researchedFacts.title} (${researchedFacts.year || 'TBA'})\nRelease Date: ${researchedFacts.releaseDate || 'TBA'}\nDirector: ${researchedFacts.director || 'Unknown'}\nCast: ${researchedFacts.cast?.join(', ') || 'Unknown'}\nRating: ${researchedFacts.rating || 'N/A'}\nOverview: ${researchedFacts.overview || ''}`
+    : promptText;
+
   const draft = await generateCreativeDraft({
-    topicTitle: promptText.slice(0, 80),
-    sourceLabel: 'Boss PM Idea',
-    contextSummary: promptText,
+    topicTitle: researchedFacts ? `${researchedFacts.title}${researchedFacts.year ? ` (${researchedFacts.year})` : ''}` : promptText.slice(0, 80),
+    sourceLabel: researchedFacts ? 'Boss PM Idea (TMDB Grounded)' : 'Boss PM Idea',
+    contextSummary: enrichedContext,
     hypeStage: 'standard',
-    bossDirection: 'Write a natural 1-2 line Hinglish Telegram post based on this Boss idea. Never mention AI.',
+    bossDirection:
+      'Write a natural 1-2 line Hinglish Telegram post based on this Boss idea using ONLY verified facts. Never invent directors, release dates, or cast. Never mention AI.',
+    preferenceGuidance: buildPreferenceGuidanceForDraft(state.editorialMemory),
     brandName: state.brandName,
     channelHandle: state.channelHandle,
   });
@@ -660,6 +776,7 @@ export async function handleBossPmTextMessage(params: {
     bossPrompt: promptText,
     headline: draft.headline,
     caption: `${draft.headline}\n\n${draft.caption}`,
+    ...(researchedFacts?.backdropUrl ? { posterUrl: researchedFacts.backdropUrl } : {}),
   };
   store.posts[postId] = post;
   saveStudioStore(store);

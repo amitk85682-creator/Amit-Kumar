@@ -9,6 +9,7 @@ import type {
   WorkspaceState,
 } from '../src/types.ts';
 import { checkSpamMessage, GROQ_VISION_MODELS, isSafePublicImageUrl, parseVisionAnalysisJson } from './ai.ts';
+import { RESEARCH_OR_QUESTION_RE } from './bossPmStudio.ts';
 import { formatCleanMovieReviewHtml } from './cinemaMinimal.ts';
 import {
   buildCasualGroupTeaser,
@@ -40,6 +41,7 @@ import {
   isFreshNewsTimestamp,
   isSafeMemePayload,
   pickBestTmdbMovieOrTvBackdrop,
+  researchMovieFacts,
 } from './scout.ts';
 
 function runScenario(
@@ -1163,6 +1165,30 @@ export function runMatrixSimulation(liveState?: WorkspaceState): MatrixSimulatio
           passed,
           actual: html.split('\n').slice(0, 2).join(' | '),
           details: 'Verified Option 1 Clean Minimal review formatting.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'RS1',
+      'Military Hard Gates',
+      'Boss PM research/question intent triggers live TMDB/DB/News grounding instead of hallucinating',
+      'Matches "Abigail 2024 ke bare me kya khayal hai" & "Abigail 2024 iske bare me research karo" and exports researchMovieFacts',
+      () => {
+        const q1 = 'Abigail 2024 ke bare me kya khayal hai';
+        const q2 = 'Abigail 2024 iske bare me research karo';
+        const q3 = 'Pushpa 2 box office post banao';
+        const passed =
+          RESEARCH_OR_QUESTION_RE.test(q1) &&
+          RESEARCH_OR_QUESTION_RE.test(q2) &&
+          !RESEARCH_OR_QUESTION_RE.test(q3) &&
+          typeof researchMovieFacts === 'function';
+        return {
+          passed,
+          actual: `q1=${RESEARCH_OR_QUESTION_RE.test(q1)}, q2=${RESEARCH_OR_QUESTION_RE.test(q2)}, q3=${RESEARCH_OR_QUESTION_RE.test(q3)}, fn=${typeof researchMovieFacts}`,
+          details: 'Routes Boss PM questions/research to live TMDB + DB + Google News brief.',
         };
       }
     )

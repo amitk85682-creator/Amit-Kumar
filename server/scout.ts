@@ -557,7 +557,7 @@ async function fetchPublicTelegramChannels(handles: string[]): Promise<ScoutSign
   const validHandles = handles
     .map((h) => extractPublicTelegramHandle(h).handle)
     .filter((h): h is string => Boolean(h))
-    .slice(0, 8);
+    .slice(0, 20);
 
   await Promise.allSettled(
     validHandles.map(async (handle) => {

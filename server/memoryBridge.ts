@@ -798,7 +798,52 @@ export function enforceHeadlineAndCaptionTruth(params: {
     }
   }
 
+  // 4. Date & Year grounding: block invented release dates (e.g. "12 Jan 2027") not present in source
+  const inventedDateMatches =
+    caption.match(
+      /\b(?:\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s+20\d{2})?|202[5-9])\b/gi
+    ) || [];
+  for (const d of inventedDateMatches) {
+    if (!sourceBlob.includes(d.toLowerCase().trim())) {
+      caption = `${cleanSourceHeadline}. Poori details aur official update neeche link par check kar sakte ho.`;
+      break;
+    }
+  }
+
   return { headline: headline.slice(0, 72), caption };
+}
+
+export function isAlreadyInQueueOrRecentBrain(topic: string, state: WorkspaceState): boolean {
+  const normTopic = String(topic || '').trim().toLowerCase();
+  if (!normTopic) return false;
+  const candTokens = extractMemoryTokens(normTopic);
+  const cutoffMs = Date.now() - 72 * 60 * 60 * 1000;
+
+  const matchesTitle = (other: string | undefined) => {
+    const o = String(other || '').trim().toLowerCase();
+    if (!o) return false;
+    if (o === normTopic || o.includes(normTopic) || normTopic.includes(o)) return true;
+    const oTokens = extractMemoryTokens(o);
+    if (candTokens.length >= 2 && oTokens.length >= 2) {
+      const oSet = new Set(oTokens);
+      const overlap = candTokens.filter((t) => oSet.has(t)).length;
+      const minLen = Math.min(candTokens.length, oTokens.length);
+      return overlap >= 2 && overlap / minLen >= 0.6;
+    }
+    return false;
+  };
+
+  for (const q of state.queue || []) {
+    const ts = new Date(q.createdAt).getTime();
+    if (!Number.isNaN(ts) && ts < cutoffMs) continue;
+    if (matchesTitle(q.sourceTitle) || matchesTitle(q.headline)) return true;
+  }
+
+  for (const b of (state.brainLogs || []).slice(0, 10)) {
+    if (matchesTitle(b.chosenTitle)) return true;
+  }
+
+  return false;
 }
 
 export function enforceMovieDostSafety(params: {

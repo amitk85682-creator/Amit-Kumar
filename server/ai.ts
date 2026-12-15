@@ -189,7 +189,7 @@ async function tryGroqChat(
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
         ],
-        temperature: 0.75,
+        temperature: jsonMode ? 0.45 : 0.7,
         max_tokens: jsonMode ? 900 : 320,
       };
       if (model.startsWith('openai/gpt-oss')) {
@@ -509,7 +509,7 @@ export async function generateCreativeDraft(params: {
     '- kicker: 1-2 words (e.g. TRAILER DROP, NEW UPDATE, OTT DROP)',
     '- headline: clean 4-8 word title (proper title case, no clickbait exclamation spam)',
     '- subline: short 4-7 word poster footer',
-    '- caption: 2 crisp, real human Hinglish sentences (20-38 words total, mention actual movie/cast/release context + honest fan reaction; NEVER write "dekhna mat bhoolna", "mat bhoolna", "Bhai log", hashtags, or markdown)',
+    '- caption: 2 crisp, real human Hinglish sentences (20-38 words total, mention ONLY facts/cast/dates explicitly present in Topic/Context — NEVER guess or invent release dates, actors, or crore figures; NEVER write "dekhna mat bhoolna", "mat bhoolna", "Bhai log", hashtags, or markdown)',
     '- pollQuestion: short blunt 3-8 word Hinglish question (no emoji)',
     '- pollOptions: array of ONLY 2 or 3 ultra-short plain-text options (1-4 words each, ZERO emojis)',
     '- posterTheme: "hype" | "festival" | "premiere" | "ott"',

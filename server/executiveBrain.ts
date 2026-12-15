@@ -22,6 +22,7 @@ import {
   enforceHeadlineAndCaptionTruth,
   getTodayIstDate,
   getTopMissingMovies,
+  isAlreadyInQueueOrRecentBrain,
   isTopicInMemory7d,
   maybeSendGroupBridgeTeaser,
   pruneGroupChatter24h,
@@ -383,8 +384,9 @@ Pick EXACTLY ONE tool from these 5 actions:
 
 STRICT FACTUALITY & ZERO HALLUCINATION RULES:
 - Stick STRICTLY to the facts in the chosen signal's title and summary.
+- NEVER invent release dates (e.g. "12 Jan 2027"), actor/cast names, or box-office figures (e.g. "2000-crore") unless explicitly written in the signal text.
 - If the signal says "to release today", "releasing today", "what to expect", or is tagged pre_hype, NEVER say "abhi aaya hai", "out now", or "Review" — write about the upcoming drop / what fans expect today.
-- NEVER invent box-office figures (like "2000-crore", "500 crore") unless that exact figure is explicitly stated in the signal text.
+- NEVER repeat a movie or poll topic that already appears in YOUR RECENT BRAIN DECISIONS or 7-DAY MEMORY. If recent decisions already mentioned "Avengers Doomsday", do NOT bring up Avengers Doomsday again — pick a completely fresh angle (e.g. Bollywood comedy, thriller climax, overrated vs underrated, OTT binge).
 
 STRICT WRITING STYLE (REAL HUMAN INDIAN CHANNEL ADMIN — ZERO BOT SLOP):
 - reasoningHinglish: 1-2 short natural plain-Hinglish sentences explaining HOW & WHY you decided (e.g. "Group mein aaj thriller ki baat chal rahi thi aur subah news post ho chuki hai, isliye DB se Maharaja spotlight choose kiya").
@@ -498,6 +500,7 @@ export async function runExecutiveBrainCycle(params: {
           s.isVerifiedLive &&
           s.url.startsWith('https://') &&
           !s.recentlyCovered &&
+          !isAlreadyInQueueOrRecentBrain(s.title, state) &&
           !isTopicInMemory7d(state.memory7d, {
             topic: s.title,
             sourceUrl: s.url,
@@ -534,12 +537,14 @@ export async function runExecutiveBrainCycle(params: {
         ? `${ist.dayOfWeek} Weekend Vibe`
         : `${ist.dayOfWeek} Weekday`;
 
-    // b) Latest standard-tier movies from FlimfyBox read-only DB (NEVER adult/explicit)
-    const rawDbMovies = await fetchLatestStandardDbMovies(12);
+    // b) Latest standard-tier movies from FlimfyBox read-only DB (exclude already published AND already queued/recently drafted!)
+    const rawDbMovies = await fetchLatestStandardDbMovies(20);
     const freshDbMovies = rawDbMovies.filter(
-      (m) => !isTopicInMemory7d(state.memory7d, { topic: m.title })
+      (m) =>
+        !isTopicInMemory7d(state.memory7d, { topic: m.title, kind: 'movie_rec' }) &&
+        !isAlreadyInQueueOrRecentBrain(m.title, state)
     );
-    const candidateDbMovies = freshDbMovies.length > 0 ? freshDbMovies : rawDbMovies;
+    const candidateDbMovies = freshDbMovies;
 
     // c) Recent 24h Group chatter & Top Missing Movie Requests
     const groupChatter = pruneGroupChatter24h(state.recentGroupChatter24h);

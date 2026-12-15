@@ -22,6 +22,7 @@ import {
   createDefaultEditorialMemory,
   enforceHeadlineAndCaptionTruth,
   enforceMovieDostSafety,
+  isAlreadyInQueueOrRecentBrain,
   isTopicInMemory7d,
   normalizeGroupBridge,
   pruneActiveEvents,
@@ -1053,6 +1054,85 @@ export function runMatrixSimulation(liveState?: WorkspaceState): MatrixSimulatio
           passed: !blockNsfw && !blockSpoiler && !blockHttp && allowClean,
           actual: `nsfw=${blockNsfw}, spoiler=${blockSpoiler}, http=${blockHttp}, clean=${allowClean}`,
           details: 'Ensures Meme-API integration never pulls NSFW or spoiler images.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'R1',
+      'Military Hard Gates',
+      'Queue & Brain History Dedupe stops repeating ALL INDIA RANK (2024)',
+      'Blocks movie already pending/skipped in queue or recent brainLogs; allows fresh movie',
+      () => {
+        const mockState: WorkspaceState = {
+          brandName: 'FlimfyBox',
+          channelHandle: '@FlimfyBoxx',
+          mode: 'approval',
+          scoutIntervalHours: 2,
+          competitorHandles: [],
+          schedule: [],
+          dostConfig: { enabled: true, spamFilterEnabled: true, replyProbability: 0.4, banterStyle: 'chill', spoilerGuard: true },
+          groupBridge: normalizeGroupBridge(undefined, 'FlimfyBoxx'),
+          memory7d: [],
+          queue: [
+            {
+              id: 'draft_air',
+              status: 'pending',
+              createdAt: new Date().toISOString(),
+              sourceTitle: 'All India Rank',
+              sourceLabel: 'DB',
+              sourceUrl: 'https://t.me/FlimfyBoxx',
+              sourceCategory: 'tmdb',
+              isVerifiedLive: true,
+              hypeStage: 'standard',
+              kicker: 'DB',
+              headline: 'All India Rank (2024)',
+              subline: 'Comedy',
+              caption: 'Test',
+              pollQuestion: '',
+              pollOptions: [],
+              posterTheme: 'premiere',
+              backdropPreset: 'premiere',
+              engineUsed: 'Test',
+            },
+          ],
+          lastSignals: [],
+          lastScoutedAt: null,
+          dailyBrief: null,
+          spamBlockedCount: 0,
+          aiCallsSavedCount: 0,
+        };
+        const repeatBlocked = isAlreadyInQueueOrRecentBrain('All India Rank', mockState);
+        const freshAllowed = !isAlreadyInQueueOrRecentBrain('Maharaja', mockState);
+        return {
+          passed: repeatBlocked && freshAllowed,
+          actual: `repeatBlocked=${repeatBlocked}, freshAllowed=${freshAllowed}`,
+          details: 'Prevents Brain from proposing the exact same pending/skipped movie every cycle.',
+        };
+      }
+    )
+  );
+
+  scenarios.push(
+    runScenario(
+      'R2',
+      'Military Hard Gates',
+      'Invented Date Guard catches fake "12 Jan 2027" release date on Chor Nikal Ke Bhaga 2',
+      'Neutralizes invented date not present in source headline/summary',
+      () => {
+        const checked = enforceHeadlineAndCaptionTruth({
+          signalTitle: 'Chor Nikal Ke Bhaga 2 Teaser Released | Yami Gautam, Sunny Kaushal',
+          signalSummary: 'Netflix India dropped the official teaser.',
+          hypeStage: 'post_release',
+          headline: 'Chor Nikal Ke Bhaga 2 Release Date',
+          caption: 'Chor Nikal Ke Bhaga 2 ka release date 12 Jan 2027 confirm hua, fans excited hain.',
+        });
+        return {
+          passed: !checked.caption.includes('12 Jan 2027'),
+          actual: `caption="${checked.caption}"`,
+          details: 'Blocks LLM-invented release dates when source gives no date.',
         };
       }
     )
